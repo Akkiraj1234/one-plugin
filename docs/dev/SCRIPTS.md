@@ -95,7 +95,7 @@ node scripts/update-changlog.mjs
 
 The helper transfers completed tasks into the current package version's section in `changelog.md` and removes them from the roadmap.
 
-See the [Roadmap](../../roadmap.md) and [Roadmap Guide](ROADMAP.md) for the required format and instructions.
+See the [Roadmap](../../ROADMAP.md) and [Roadmap Guide](ROADMAP.md) for the required format and instructions.
 
 ## Source References
 

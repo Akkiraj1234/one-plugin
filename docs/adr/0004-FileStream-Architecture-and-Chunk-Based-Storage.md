@@ -1,366 +1,252 @@
-<!-- markdownlint-disable MD007 MD013 -->
+<!-- markdownlint-disable MD007 MD036 MD010-->
 
 # ADR 0004: FileStream Architecture and Chunk-Based Storage
 
-> **Author**: [Akhand Raj](https://github.com/Akkiraj123)
-> **Status**: Proposed
-> **Date**: 25 November 2026
+> **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
+> **Status** : Proposed  
+> **Date** : 29 November 2026  
+> **Decision:** Use a FileStream system with ReadStream and WriteStream to manage Markdown-based, chunked database storage using a custom text format.
+
+## Overview
+
+This ADR defines how MarkDB stores database content across multiple physical files while exposing them as one continuous logical stream.
+
+FileStream manages chunk indexing, allocation, reading, and writing through two components: `ReadStream` and `WriteStream`.
+
+For ADR conventions and the complete decision index, see the [ADR index](README.md).
 
 ## Table of Contents
 
 - [Context](#context)
 - [Decision](#decision)
-    - [1. Storage Format](#1-storage-format)
-    - [2. UTF-8 Encoding and Byte Measurement](#2-utf-8-encoding-and-byte-measurement)
-    - [3. Chunk Size](#3-chunk-size)
-    - [4. Logical Stream Architecture](#4-logical-stream-architecture)
-    - [5. Chunk Index](#5-chunk-index)
-    - [6. ReadStream](#6-readstream)
-    - [7. WriteStream](#7-writestream)
-    - [8. Chunk Management](#8-chunk-management)
-    - [9. Write Finalization and Consistency](#9-write-finalization-and-consistency)
-    - [10. Error Handling](#10-error-handling)
-- [Storage Structure](#storage-structure)
+    - [ADR 0004.001: Storage Format](#adr-0004001-storage-format)
+    - [ADR 0004.002: UTF-8 Encoding and Chunk Size](#adr-0004002-utf-8-encoding-and-chunk-size)
+    - [ADR 0004.003: Logical Stream and Chunk Index](#adr-0004003-logical-stream-and-chunk-index)
+    - [ADR 0004.004: ReadStream](#adr-0004004-readstream)
+    - [ADR 0004.005: WriteStream and Chunk Management](#adr-0004005-writestream-and-chunk-management)
+    - [ADR 0004.006: Write Finalization and Error Handling](#adr-0004006-write-finalization-and-error-handling)
+    - [ADR 0004.007: Index Management](#adr-0004007-index-management)
+- [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
+- [Related ADRs](#related-adrs)
+- [Version History](#version-history)
 
 ## Context
 
-MarkDB uses a chunk-based storage system to store database data inside an Obsidian vault.
+Storing an entire database in one file requires handling large amounts of data even when only a small portion is needed.
 
-Instead of storing an entire database in one large file, the data is divided into multiple smaller files. This makes it possible to read and write portions of a database without loading the entire database into memory.
+Splitting data into multiple files introduces other responsibilities, including chunk allocation, ordering, indexing, and reads across file boundaries.
 
-However, working directly with individual chunk files introduces several problems:
-
-- Applications would need to know which physical file contains the required data.
-- Reading data across multiple chunks would require managing file boundaries.
-- Writing data would require handling chunk allocation, splitting and indexing.
-- Maintaining the logical order of chunks would become difficult as the database grows.
-- Applications would need to understand the physical storage structure.
-
-Managing these operations individually would make MarkDB more complicated and tightly couple the database API to its physical storage implementation.
-
-MarkDB therefore needs a stream abstraction that treats multiple physical chunk files as a single continuous text stream.
-
-Applications should be able to read and write database data without knowing how many chunks exist or where individual pieces of data are physically stored.
+FileStream provides a common abstraction that hides these physical storage details from applications.
 
 ## Decision
 
-We will implement a FileStream system consisting of two main components:
+### ADR 0004.001: Storage Format
 
-- **ReadStream**: Reads data from multiple chunk files as one continuous stream.
-- **WriteStream**: Writes data into multiple chunk files while maintaining their logical order and index.
-
-Both components will operate on UTF-8 text. Physical chunk management, indexing and file operations will remain internal to FileStream.
-
-### 1. Storage Format
+**V0.1**
 
 MarkDB will use Markdown files (`.md`) as its physical storage format.
 
 Database content will be stored inside a custom `mkdb` code block.
 
+Example chunk content:
+
+```mkdb
+MARKDB-CHUNK | v1
+<raw UTF-8 payload>
+```
+
+The chunk format uses a custom text representation rather than a JSON envelope.
+
+Markdown is chosen because:
+
+- `.md` files work with Obsidian Sync's default Markdown support.
+- Other file types may require users to enable `Sync all other types`.
+- The code block keeps database content separate from normal Markdown syntax and prevents its contents from being interpreted as ordinary links.
+
+FileStream handles the storage wrapper internally and exposes plain text through its public interface.
+
+The payload format belongs to the database implementation. FileStream does not require or interpret JSON.
+
+### ADR 0004.002: UTF-8 Encoding and Chunk Size
+
+**V0.1**
+
+All stream content will use UTF-8 encoding.
+
+The public API accepts and returns JavaScript strings, but chunk allocation must use actual UTF-8 byte lengths.
+
+The maximum physical chunk size is **64 KiB (65,536 bytes)**, including the Markdown wrapper.
+
+- The available payload capacity is smaller than 64 KiB.
+- Chunk boundaries must never split a UTF-8 character.
+- Chunk splitting must use encoded byte lengths, not JavaScript string length.
+- A compatible byte-length implementation must be available if `TextEncoder` is unavailable.
+
+The initial implementation will use a fixed chunk size.
+
+### ADR 0004.003: Logical Stream and Chunk Index
+
+**V0.1**
+
+FileStream exposes multiple physical chunks as one continuous logical stream.
+
+A separate `index.md` file describes the logical arrangement of chunks.
+
+The index will use a custom, versioned, line-oriented text format rather than JSON.
+
 Example:
 
-    ```mkdb
-    {
-      "version": 1,
-      "data": "example"
-    }
-    ```
+```mkdb-index
+FILESTREAM-INDEX | v1
+TOTAL_SIZE | 150000
+CHUNK | 001 | 0 | 60000 | chunks/001.md
+CHUNK | 002 | 60000 | 60000 | chunks/002.md
+CHUNK | 003 | 120000 | 30000 | chunks/003.md
+```
 
-> #### Reason
->
-> The reason we have choosen markdown wrapper with markdb code block is that according to [bsidian](https://obsidian.md/help/sync/settings) which means we cant use . dot folder and we cant use custom extension and 
-> we has 2 options in that case either client turn on sync all setting and either we use .md 
-> and we have choosen .md file becuse turning all sync all would be bad for the user experince
-> since i dont mind pdf json to be synced acorss my device and we are .md file so it can be synced
-> 2. why code block
-> the reason behind code block is that obsdian try to index each file and its content for links and all
-> but a database file does not contain any so we uses codeblock so obsdian by mistake does not makke any Conectiones out of it
+Each chunk entry contains:
 
-this insure that The Markdown wrapper allows MarkDB files to be synchronized by Obsidian Sync using its default Markdown file support. FileStream will be responsible for reading and writing the content inside this storage format.
+| Field  | Description                      |
+| ------ | -------------------------------- |
+| ID     | Unique physical chunk identifier |
+| Offset | Starting logical byte position   |
+| Size   | Payload size in UTF-8 bytes      |
+| Path   | Physical file location           |
 
-The stream interface will expose plain text rather than Markdown-specific content. The Markdown wrapper will be handled internally when reading and writing physical chunk files.
+The format must support escaping reserved characters so records can be parsed reliably.
 
-### 2. UTF-8 Encoding and Byte Measurement
+The index is the source of truth for logical chunk ordering. Physical filenames must not determine stream order.
 
-All stream content will be stored as UTF-8 encoded text.
+### ADR 0004.004: ReadStream
 
-The public stream API will accept and return JavaScript strings rather than raw byte arrays.
+**V0.1**
 
-However, chunk allocation and size measurement will always use the actual UTF-8 encoded byte length.
+`ReadStream` reads multiple physical chunks as one continuous text stream.
 
-This distinction is important because JavaScript string length does not represent the actual UTF-8 storage size.
-
-For example:
-
-- ASCII characters generally require 1 byte.
-- Many non-ASCII characters require multiple bytes.
-- Some Unicode characters, including emoji, require 4 bytes.
-
-FileStream must calculate the encoded byte length before allocating or writing data to a chunk.
-
-**Chunk boundaries must never split a UTF-8 character.**
-
-The implementation must also remain compatible with supported Obsidian environments. If `TextEncoder` is unavailable, an alternative UTF-8 byte-length implementation will be provided.
-
-### 3. Chunk Size
-
-The default maximum physical chunk size will be **64 KiB (65,536 bytes)**.
-
-Each physical chunk will have its own Markdown wrapper, so the available space for database content will be smaller than 64 KiB.
-
-The implementation must account for:
-
-- The opening `mkdb` code block.
-- The closing code block.
-- Newline characters.
-- The actual UTF-8 encoded payload size.
-
-The complete physical file must not exceed the configured chunk size.
-
-The initial implementation will use a fixed 64 KiB chunk size. Configurable chunk sizes may be considered separately in the future.
-
-### 4. Logical Stream Architecture
-
-FileStream will provide a logical view of multiple physical chunk files.
-
-For example, a database might contain the following physical files:
-
-    MarkDB/
-    └── Hobbies/
-        ├── index.md
-        └── chunks/
-            ├── 001.md
-            ├── 002.md
-            ├── 003.md
-            └── 004.md
-
-Although the data is stored in separate files, ReadStream and WriteStream will treat it as one continuous stream.
-
-The logical stream will maintain an ordered mapping between:
-
-- Logical stream positions.
-- Physical chunk identities.
-- Local byte offsets inside each chunk.
-- Available payload lengths.
-
-The stream must not depend on physical filenames to determine logical order.
-
-Chunk identities will remain stable when possible. Logical ordering will be managed by the index rather than by linking one physical chunk directly to another.
-
-Applications will interact with the stream through its API instead of accessing chunk files directly.
-
-### 5. Chunk Index
-
-FileStream will maintain an index describing the logical arrangement of physical chunks.
-
-The index will contain enough information to locate data without reading every chunk file.
-
-At a minimum, each chunk entry will contain:
-
-| Field    | Description                      |
-| -------- | -------------------------------- |
-| `id`     | Unique physical chunk identifier |
-| `offset` | Starting logical byte position   |
-| `size`   | Payload size in UTF-8 bytes      |
-| `path`   | Physical file location           |
-
-Example logical index:
-
-    {
-      "version": 1,
-      "totalSize": 150000,
-      "chunks": [
-        {
-          "id": "001",
-          "offset": 0,
-          "size": 60000,
-          "path": "chunks/001.md"
-        },
-        {
-          "id": "002",
-          "offset": 60000,
-          "size": 60000,
-          "path": "chunks/002.md"
-        },
-        {
-          "id": "003",
-          "offset": 120000,
-          "size": 30000,
-          "path": "chunks/003.md"
-        }
-      ]
-    }
-
-The index will be stored separately from the chunk content.
-
-ReadStream will use this index to locate the physical chunk containing a requested logical position.
-
-For example, reading from logical offset `65000` should locate the second chunk directly instead of opening the first chunk and reading through it.
-
-The index will be loaded once when opening the stream and maintained in memory during stream operations.
-
-### 6. ReadStream
-
-ReadStream will expose multiple physical chunks as one continuous readable text stream.
-
-It will be responsible for:
+Its responsibilities include:
 
 - Loading the logical index.
-- Locating the appropriate chunk for a requested position.
-- Reading only the required physical chunks.
-- Removing the Markdown wrapper before returning content.
-- Combining data across chunk boundaries when necessary.
-- Maintaining correct UTF-8 character boundaries.
+- Locating chunks using logical offsets.
+- Reading only the required chunks.
+- Removing storage wrappers.
+- Combining data across chunk boundaries.
+- Preserving UTF-8 character boundaries.
 
-A read operation should not require loading the entire database into memory.
-
-For example, if a database contains 100 chunks and an application requests data located in the 50th chunk, ReadStream should be able to locate and read that chunk directly using the index.
-
-The logical stream should provide a sequential reading interface as well as support for reading a specific logical byte range.
+ReadStream must support sequential reading and logical byte-range reads without loading the entire database into memory.
 
 The exact public API will be defined during implementation.
 
-### 7. WriteStream
+### ADR 0004.005: WriteStream and Chunk Management
 
-WriteStream will provide a single logical interface for writing data across multiple physical chunk files.
+**V0.1**
 
-Applications should not need to manage individual chunk creation, file splitting or index updates.
+`WriteStream` provides a single logical interface for writing across physical chunks.
 
-WriteStream will be responsible for:
+Its responsibilities include:
 
 - Accepting plain UTF-8 text.
-- Calculating the actual encoded byte length.
-- Dividing the content into valid chunk boundaries.
+- Measuring encoded byte lengths.
+- Splitting data at valid UTF-8 boundaries.
 - Creating physical Markdown chunk files.
 - Maintaining logical chunk ordering.
 - Generating the updated index.
-- Finalizing the written stream.
+- Finalizing writes.
 
-When a chunk reaches its available payload capacity, WriteStream will continue writing into another chunk.
+When a chunk reaches its available payload capacity, writing continues in another chunk.
 
-Chunk splitting must never break a UTF-8 character.
+WriteStream must use a bounded internal buffer rather than requiring the entire database to remain in memory.
 
-WriteStream should also avoid requiring the entire database to remain in memory while writing. It should use a bounded internal buffer and write completed chunks to the vault.
+Physical chunk management remains internal to FileStream. Applications must not manually create chunks, calculate offsets, manage ordering, or update the index.
 
-The stream API should hide physical chunk allocation from applications.
+Unchanged chunks should be reused where possible.
 
-### 8. Chunk Management
+### ADR 0004.006: Write Finalization and Error Handling
 
-Physical chunk management will remain internal to FileStream.
+**V0.1**
 
-Applications must not need to:
+FileStream will use staged writes to prevent the active stream from referencing incomplete chunks.
 
-- Determine which chunk contains a particular position.
-- Create physical chunk files manually.
-- Maintain chunk ordering.
-- Calculate logical offsets.
-- Split content between files.
-- Update the chunk index manually.
+The process is:
 
-FileStream will handle these responsibilities.
-
-Each chunk will be identified independently of its logical position. This allows the logical order to change without relying on linked-list-style references between physical files.
-
-Unchanged chunks may be reused during updates where possible.
-
-The index will remain the source of truth for the current logical stream layout.
-
-### 9. Write Finalization and Consistency
-
-Writing multiple physical files introduces a consistency problem.
-
-If a write operation fails halfway through, the database must not start using an incomplete set of chunks.
-
-FileStream will therefore use a staged write process.
-
-The process will follow these general steps:
-
-1. Begin a new write operation.
-2. Generate the updated chunk files.
-3. Generate the updated logical index.
-4. Complete all required physical writes.
-5. Publish the new index only after the required chunks have been written successfully.
-6. Clean up obsolete chunks after the new layout has been committed.
+1. Generate the updated chunk files.
+2. Generate the updated logical index.
+3. Complete the required physical writes.
+4. Publish the new index.
+5. Remove obsolete chunks after successful publication.
 
 The previous index must remain valid until the new index is successfully published.
 
-A failed write must not cause the current logical stream to reference incomplete or missing chunks.
+Obsidian Vault operations do not provide a multi-file transaction. The implementation must account for this limitation and use the actual guarantees of individual file operations.
 
-Where possible, unchanged chunks will be reused rather than rewritten.
+FileStream must detect and report:
 
-The implementation must account for the fact that Obsidian Vault operations do not provide a multi-file transaction. The publication mechanism must therefore be designed around individual file operations and their actual guarantees.
-
-Detailed crash recovery, journal handling and database-level transaction semantics will be documented separately.
-
-### 10. Error Handling
-
-FileStream must detect and report errors involving:
-
-- Missing chunk files.
-- Invalid or corrupted chunk content.
-- Invalid chunk indexes.
-- UTF-8 encoding errors.
+- Missing or corrupted chunks.
+- Invalid indexes.
 - Unexpected chunk sizes.
+- UTF-8 encoding errors.
 - Failed file reads or writes.
 - Failed index updates.
 - Incomplete write operations.
 
 Errors must be propagated to the caller rather than silently ignored.
 
-The higher-level MarkDB manager will be responsible for coordinating error handling with the OnePlugin runtime.
+Journal handling, crash recovery, and database-level transaction semantics are defined separately in [ADR 0005](./0005-markdb-write-ahead-logging-and-recovery-strategy.md).
 
-## Storage Structure
+### ADR 0004.007: Index Management
 
-The expected storage structure will look similar to this:
+**V0.1**
 
-    MarkDB/
-    └── Hobbies/
-        ├── index.md
-        └── chunks/
-            ├── 001.md
-            ├── 002.md
-            ├── 003.md
-            └── ...
+The index will be loaded into memory when a stream opens and maintained during stream operations.
 
-The index will describe the logical stream layout, while the chunk files will contain the actual database text.
+The following rules apply:
 
-The physical structure is an internal implementation detail. Applications will interact with the logical stream rather than individual files.
+- Chunk entries must be ordered by logical offset.
+- Chunk ranges must not overlap or contain unintended gaps.
+- `totalSize` must match the logical stream size.
+- Chunk IDs must remain unique.
+- Unchanged chunks should retain their IDs when reused.
+- New chunks must receive new IDs.
+- When chunk sizes change, affected logical offsets must be recalculated.
+- ReadStream must use the index to locate chunks without scanning every physical file.
+- Invalid or corrupted indexes must be reported rather than silently accepted.
+
+Index changes must be serialized per stream to prevent conflicting updates.
+
+A new index must only become active after its required chunk files have been written successfully.
+
+Detailed lookup algorithms and index optimizations belong in the developer documentation.
+
+## Alternatives Considered
+
+1. **Single large database file:** Rejected because reading and updating portions of the database would require handling a large file.
+2. **Custom file extensions:** Rejected because users may need to enable `Sync all other types` in Obsidian Sync.
+3. **JSON storage metadata:** Rejected because FileStream will use its own versioned text format.
+4. **Raw Markdown content:** Rejected because database content should not be interpreted as ordinary Markdown links or syntax.
+5. **Application-managed chunks:** Rejected because physical storage management should remain internal to FileStream.
 
 ## Consequences
 
-### Benefits
-
-- Multiple physical files can be accessed as one logical stream.
-- Applications do not need to manage individual chunk files.
-- Random reads can locate the required chunk through the index.
-- Only the required chunks need to be read for a requested range.
-- UTF-8 byte measurement keeps physical chunk sizes controlled.
+- Multiple physical files behave as one logical stream.
+- Applications do not need to manage individual chunks.
+- Indexed reads can locate required chunks directly.
+- UTF-8 byte measurement controls physical file sizes.
+- Custom text formats keep storage metadata independent of JSON.
 - Markdown storage works with Obsidian Sync's default Markdown support.
-- The chunk size provides a predictable upper bound for physical files.
-- Physical chunk ordering is independent of filenames.
-- The architecture allows unchanged chunks to be reused during updates.
-
-### Limitations and Trade-offs
-
-- Maintaining an index introduces additional storage and synchronization work.
-- Updating logical stream positions may require rebuilding parts of the index.
-- UTF-8 byte measurement adds processing overhead.
-- Markdown wrappers reduce the available payload capacity of each chunk.
-- Multiple physical file operations cannot be treated as one atomic transaction.
-- Failed writes may leave unused or incomplete physical files that require cleanup.
+- The index introduces additional storage and maintenance requirements.
+- Staged writes require additional file operations.
+- Multiple physical file operations cannot provide a multi-file atomic transaction.
+- Failed writes may leave unused chunks requiring cleanup.
 - Obsidian Sync conflicts may still occur when multiple devices modify the same database.
-- The initial implementation will use a fixed 64 KiB physical chunk size.
 
-### Future Considerations
+## Related ADRs
 
-The following areas will be considered separately:
+- [ADR 0003: MarkDB Architecture and Database Management Strategy](./0003-markdb-architecture-and-persistence-strategy.md)
+- [ADR 0005: MarkDB Write-Ahead Logging and Recovery Strategy](./0005-markdb-write-ahead-logging-and-recovery-strategy.md)
+- [ADR 0006: MarkDB Index Management and Synchronization Strategy](./0006-markdb-index-management-and-synchronization-strategy.md)
 
-- Journal and recovery architecture.
-- Database-level transaction handling.
-- Concurrent read and write coordination.
-- Chunk size benchmarking.
-- Index optimization for large databases.
-- Configurable storage locations.
-- Configurable chunk sizes.
-- Advanced chunk reuse and compaction strategies.
+## Version History
+
+**V0.1**
+
+Initial proposal defining Markdown storage, custom text formats, fixed-size chunks, logical indexing, ReadStream, WriteStream, and staged write finalization.

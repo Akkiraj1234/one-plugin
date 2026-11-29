@@ -1,31 +1,48 @@
+<!-- markdownlint-disable MD036 MD010 MD007-->
+
 # ADR 0002: Settings State and Change Notifications
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
 > **Status** : Accepted  
-> **Date:** 22 November 2026  
+> **Date** : 22 November 2026  
 > **Decision:** Use one shared settings object with dirty tracking, debounced saving, and path-based change listeners.
 
 ## Overview
 
-OnePlugin stores plugin-wide and application settings in one object. This ADR explains how settings are loaded, updated, saved, and shared with applications.
+This ADR defines how OnePlugin settings are loaded, updated, saved, and shared with applications.
 
-Applications receive the complete settings object through `SettingContext.getSetting()`. They can update their own settings and listen for changes using dot-separated paths.
+Applications access the complete settings object through `SettingContext.getSetting()`. `DirtyObject` tracks changes and creates save snapshots, while `settingEventTree` manages path-based change notifications.
 
-`DirtyObject` tracks changes and handles save snapshots, while `settingEventTree` finds the listeners that need to be notified.
+For ADR conventions and the complete decision index, see the [ADR index](README.md).
+
+## Table of Contents
+
+- [Context](#context)
+- [Decision](#decision)
+    - [ADR 0002.001: Shared Settings Object](#adr-0002001-shared-settings-object)
+    - [ADR 0002.002: Change Tracking and Persistence](#adr-0002002-change-tracking-and-persistence)
+    - [ADR 0002.003: Path-Based Change Notifications](#adr-0002003-path-based-change-notifications)
+    - [ADR 0002.004: Application Settings UI](#adr-0002004-application-settings-ui)
+    - [ADR 0002.005: Usage Rules and Limitations](#adr-0002005-usage-rules-and-limitations)
+- [Alternatives Considered](#alternatives-considered)
+- [Consequences](#consequences)
+- [Version History](#version-history)
 
 ## Context
 
-Each application has its own default settings, stored under its application ID. When the plugin loads, saved settings are merged with these defaults so that new default values are not lost when older settings are loaded.
+Each application provides default settings under its application ID. During initialization, saved settings are merged with these defaults so that missing values from newer defaults are preserved.
 
-Applications also need a way to react to setting changes. For example, a listener registered for `hobby-manager` should be notified when `hobby-manager.enabled` changes.
+Applications also need to react to setting changes. For example, a listener registered for `hobby-manager` should be notified when `hobby-manager.enabled` changes.
 
-Saving after every change would create unnecessary writes. Saving only when the plugin closes could also cause data loss. We need a simple way to handle both.
+Saving after every change creates unnecessary writes, while saving only during shutdown risks losing recent changes. The settings system must handle both concerns.
 
 ## Decision
 
-### 1. One shared settings object
+### ADR 0002.001: Shared Settings Object
 
-`OnePluginSettingTab` loads the saved data, merges it with the defaults, and wraps it in `DirtyObject`.
+**V0.1**
+
+`OnePluginSettingTab` loads saved settings, merges them with the defaults, and wraps the resulting object in `DirtyObject`.
 
 Applications access the complete settings object:
 
@@ -36,90 +53,113 @@ const hobbyManager = settings['hobby-manager'];
 
 Each application should only read and update its own settings. Plugin-wide settings, such as `databasePath`, remain in the same object.
 
-This keeps settings in one place without creating separate stores or wrappers for every application.
+The shared object is mutable, and ownership is maintained through developer conventions rather than runtime restrictions.
 
-### 2. Change tracking and saving
+### ADR 0002.002: Change Tracking and Persistence
 
-`DirtyObject` uses a recursive Proxy to track changes to nested objects and arrays. It also records the changed property path and creates snapshots for saving.
+**V0.1**
 
-Whenever a setting changes, a save is scheduled after 1.5 seconds. If another change happens before then, the timer resets.
+`DirtyObject` uses a recursive Proxy to track changes to nested plain objects and arrays. It records mutation paths and maintains a shared dirty state.
 
-This groups nearby changes into one save instead of writing to storage after every update.
+- Saving is scheduled 1.5 seconds after a change.
+- Further changes reset the timer.
+- Nearby changes are grouped into one save.
+- `DirtyObject.save()` creates an immutable snapshot and persists it through `plugin.saveData()`.
+- `flushSave()` cancels the pending timer and attempts to save the latest settings during shutdown.
+- Failed saves are logged, and the object remains dirty.
+- There is no automatic retry loop.
 
-During runtime shutdown, `flushSave()` cancels the pending timer and attempts to save the latest settings immediately.
+Another change or a shutdown save attempt can trigger another save.
 
-If a save fails, the error is logged and the object remains dirty. There is no automatic retry loop. Another change or runtime shutdown can trigger another save attempt.
+**Concurrency Limitation**
 
-### 3. Path-based change notifications
+`DirtyObject.save()` acquires a mutex while creating and persisting its snapshot. However, direct Proxy mutations do not acquire this mutex.
 
-`settingEventTree` uses a Trie to store listeners by path.
+A direct mutation during an ongoing save can occur while an older snapshot is being persisted. The newer mutation remains dirty, but may not be included in that snapshot.
 
-For example, registering `hobby-manager.enabled` creates this path:
+This is a known V1 limitation. Developers must use `safeDirty()` for operations that access or modify shared settings across asynchronous boundaries.
+
+```ts
+await dirty.safeDirty(async (settings) => {
+	settings['hobby-manager'].enabled = false;
+
+	await someAsyncOperation();
+
+	settings['hobby-manager'].theme = 'dark';
+});
+```
+
+`safeDirty()` serializes protected operations against other mutex-protected operations, including saves.
+
+### ADR 0002.003: Path-Based Change Notifications
+
+**V0.1**
+
+`settingEventTree` uses a Trie to store listeners by dot-separated paths.
+
+For example, registering `hobby-manager.enabled` creates:
 
 ```text
 root
- └── hobby-manager
-      └── enabled
+└── hobby-manager
+    └── enabled
 ```
 
 When `hobby-manager.enabled` changes, listeners registered for both `hobby-manager` and `hobby-manager.enabled` are notified.
 
-Each listener receives the current value at its own registered path.
+Each listener receives the current value at its registered path.
 
-`register(path, callback)` also returns an unsubscribe function, so applications can remove listeners when they no longer need them.
+- `register(path, callback)` registers a listener.
+- Registration returns an unsubscribe function.
+- Listener errors are logged without stopping other listeners.
 
-A listener error is logged without stopping the other listeners from running.
+### ADR 0002.004: Application Settings UI
 
-### 4. Application settings UI
+**V0.1**
 
-Applications can request their own settings container using `createContainer(id)`.
+Applications can request their own settings container through `createContainer(id)`.
 
-The container is added to OnePlugin's settings tab. Applications do not have to create one if they don't need a settings UI.
+- Containers are added to OnePlugin's settings tab.
+- Applications do not need a container if they have no settings UI.
+- Root settings currently include the database path control.
+- The database path Save button updates `databasePath` in memory. Normal dirty tracking handles persistence.
 
-The root settings currently include the database path control. Its Save button updates `databasePath`, and the normal dirty-tracking process handles persistence.
+### ADR 0002.005: Usage Rules and Limitations
 
-### 5. Usage rules and limitations
+**V0.1**
 
-This system has a few rules that applications must follow:
+Applications must follow these rules:
 
 1. Always update the object returned by `getSetting()`. Changes to copied objects are not tracked.
-2. Keep settings mutations synchronous. Direct Proxy writes are not serialized with an ongoing save.
-3. Avoid changing settings inside listener callbacks. This can trigger more notifications and create loops.
-4. Listener paths use dots as separators, so setting keys that need listeners must not contain dots.
+2. Use `safeDirty()` for operations that access or modify shared settings across asynchronous boundaries.
+3. Avoid changing settings inside listener callbacks to prevent additional notifications and potential loops.
+4. Listener paths use dots as separators. Setting keys containing dots are unsuitable for path-based listeners.
 5. Each application is responsible for validating its own settings values.
 6. Do not assume a delayed save has succeeded. Save failures are logged.
 
-There is also a concurrency limitation. A direct mutation made while `DirtyObject.save()` is waiting for storage can race with the save snapshot.
-
-Until the settings API provides a serialized mutation method, applications should not use settings as shared mutable state across `await` operations.
-
 ## Alternatives Considered
 
-1. **Save only during shutdown:** Rejected because crashes or unexpected reloads could lose recent changes.
-2. **Save after every mutation:** Rejected because frequent UI changes would create unnecessary writes.
-3. **Use a flat listener map:** Rejected because parent-path notifications would require manual prefix matching.
-4. **Give every application a separate settings store:** Rejected because it adds complexity when Obsidian already stores plugin data in one object.
-5. **Make settings immutable:** Rejected because current applications need simple, direct updates.
-6. **Add automatic retries:** Rejected because retry rules and failure handling have not been designed yet.
+1. **Save only during shutdown:** Rejected because unexpected shutdowns could cause recent changes to be lost.
+2. **Save after every mutation:** Rejected because frequent UI changes create unnecessary writes.
+3. **Use a flat listener map:** Rejected because parent-path notifications require manual prefix matching.
+4. **Give every application a separate settings store:** Rejected because Obsidian already stores plugin data in one object.
+5. **Make settings immutable:** Rejected because applications need simple, direct updates.
+6. **Add automatic retries:** Rejected because retry rules and failure handling have not been designed.
 
 ## Consequences
 
 - Settings are stored and saved through one central system.
 - Nearby changes are grouped into fewer storage writes.
-- Applications can listen to both exact and parent setting paths.
-- Applications must respect ownership of their settings.
-- The current API is flexible but does not provide strong type safety.
-- Dirty tracking helps with persistence, but does not make asynchronous mutations safe.
+- Applications can listen to exact and parent setting paths.
+- Settings ownership relies on developer conventions.
+- The current API does not provide strong type safety.
+- Direct Proxy mutations are not automatically synchronized with ongoing saves.
+- `safeDirty()` provides synchronization for protected asynchronous operations.
 - Listener errors do not stop other listeners.
 - Dot-separated paths limit which setting keys can be observed.
 
-## Follow-up Decisions
+## Version History
 
-No additional runtime decision is needed for now.
+**V0.1**
 
-A new ADR should be written when a major decision is made about:
-
-- MarkDB storage formats, migrations, or lifecycle.
-- Widget communication and ownership.
-- Automatic application registration.
-- A typed, validated, or serialized settings API.
+Initial accepted decision defining shared settings, dirty tracking, debounced persistence, and path-based change notifications.

@@ -58,7 +58,7 @@ Commit the updated files together.
 
 For details about release-related commands and automation, see the [Package Scripts](SCRIPTS.md) guide.
 
-When updating the roadmap, edit the root [`roadmap.md`](../../roadmap.md) and follow the structure described in this guide.
+When updating the roadmap, edit the root [`ROADMAP.md`](../../ROADMAP.md) and follow the structure described in this guide.
 
 ## Future Improvements to Roadmap Management
 

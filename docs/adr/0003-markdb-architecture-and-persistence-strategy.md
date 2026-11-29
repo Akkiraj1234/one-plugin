@@ -1,340 +1,290 @@
-<!-- markdownlint-disable MD007 -->
+<!-- markdownlint-disable MD007 MD036 -->
 
-# ADR 0003: MarkDB Architecture and Persistence Strategy
+# ADR 0003: MarkDB Architecture and Database Management Strategy
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
 > **Status** : Proposed  
-> **Date** : 23 November 2026  
-> **Decision:** Introduce a centralized MarkDB manager with cached database instances, buffered writes, journal-based recovery, and chunk-based storage.
+> **Date** : 29 November 2026  
+> **Decision:** Introduce a centralized MarkDB manager to manage database instances, track mutations, coordinate persistence, and provide applications with a controlled database API.
 
 ## Overview
 
-This proposal establishes a new architecture for MarkDB and defines how database instances, caching, change tracking, and persistence should be managed across OnePlugin.
+MarkDB is an Obsidian-compatible database manager and storage provider designed for OnePlugin.
 
-The main MarkDB instance will be initialized by `OnePluginRuntime` and will act as the central manager for all database operations. It will manage database instances, collect changes, decide when to save data, and coordinate the persistence process.
+MarkDB itself is not a database. It acts as a central manager responsible for managing multiple database instances and coordinating their operations.
 
-Database modifications will first be collected in a temporary buffer and then written to a persistent journal before being applied to the actual database. During startup, MarkDB will check for pending journal data and recover changes that were not successfully committed.
+Its primary responsibilities include database lifecycle management, mutation tracking, save coordination, and providing applications with controlled access to database instances.
 
-At the storage level, MarkDB will use a custom ChunkStream implementation to read and write data through multiple fixed-size files inside the Obsidian vault.
+The underlying persistence, logging, recovery, and physical storage mechanisms are handled through dedicated internal components and documented in their respective ADRs.
 
-This proposal also defines three supported formats: JSON, Database, and File.
+For ADR conventions and the complete decision index, see the [ADR index](README.md).
 
 ## Table of Contents
 
 - [Context](#context)
 - [Decision](#decision)
-    - [Main MarkDB Instance](#main-markdb-instance)
-    - [Database Instance Management](#database-instance-management)
-    - [DirtyObject Integration](#dirtyobject-integration)
-    - [Write Collection and Persistence](#write-collection-and-persistence)
-    - [Startup Recovery](#startup-recovery)
-    - [ChunkStream Storage](#chunkstream-storage)
-    - [Database Formats](#database-formats)
-- [Runtime Responsibilities](#runtime-responsibilities)
+    - [ADR 0003.001: Centralized MarkDB Manager](#adr-0003001-centralized-markdb-manager)
+    - [ADR 0003.002: Managed Database Instances](#adr-0003002-managed-database-instances)
+    - [ADR 0003.003: Restricted Application API](#adr-0003003-restricted-application-api)
+    - [ADR 0003.004: Centralized Mutation Tracking](#adr-0003004-centralized-mutation-tracking)
+    - [ADR 0003.005: Centralized Save Management](#adr-0003005-centralized-save-management)
+    - [ADR 0003.006: Shared Data Access](#adr-0003006-shared-data-access)
+- [Runtime Lifecycle](#runtime-lifecycle)
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
-- [Example Structure](#example-structure)
-- [Summary](#summary)
+- [Related ADRs](#related-adrs)
 
 ## Context
 
-The current MarkDB implementation provides basic database formats and instance caching. However, each database instance manages its own cached data and saving process.
+The new MarkDB architecture replaces the [previous model](../dev/legacy/legacy-markdb-implementation.md) in which individual database instances managed their own cached data and persistence processes.
 
-The proposed design moves these responsibilities into a single MarkDB manager.
+As OnePlugin grows and multiple applications begin using the same databases, independently managing these responsibilities can introduce duplicated instances, inconsistent data, and uncoordinated save operations.
 
-This will allow OnePlugin applications to share database instances and use a common persistence system instead of managing database saving independently.
+A centralized system is needed to manage database instances and provide a consistent interface for all applications.
 
-The storage system should also support recovery after unexpected shutdowns and provide a chunk-based storage layer for handling larger amounts of data.
+The architecture must:
+
+- Provide a controlled API for applications to perform database operations.
+- Ensure the same database is represented by the same managed instance.
+- Track mutations across all open database instances.
+- Coordinate saving across multiple database instances.
+- Prevent unnecessary or duplicate save operations.
+- Provide consistent access to shared database data.
+- Keep internal persistence and recovery operations under MarkDB's control.
 
 ## Decision
 
-We will introduce a centralized MarkDB manager initialized inside `OnePluginRuntime`.
+We will implement MarkDB as a centralized database manager responsible for managing database instances and coordinating their lifecycle and persistence.
 
-### Main MarkDB Instance
+The main MarkDB instance will be initialized by `OnePluginRuntime` and shared with applications through `ApplicationContext`.
 
-The main MarkDB instance will manage all database instances and their persistence.
+MarkDB will own its database instances and coordinate database operations through internal management components.
 
-Its responsibilities will include:
+### ADR 0003.001: Centralized MarkDB Manager
 
-- Managing database instances.
-- Managing cached data.
-- Coordinating read and write operations.
-- Tracking database modifications.
-- Collecting pending writes.
-- Deciding when data should be saved.
-- Managing the journal and commit process.
-- Recovering pending changes during startup.
-- Managing the underlying storage system.
+**V0.1**
 
-Applications will receive the shared MarkDB instance through `ApplicationContext`.
+MarkDB will act as the central coordinator for database operations.
 
-### Database Instance Management
+Its responsibilities include:
 
-MarkDB will expose two primary methods:
+- Managing database instances and their lifecycle.
+- Maintaining the database instance registry.
+- Coordinating database read and write operations.
+- Tracking mutations across open database instances.
+- Coordinating automatic and manual save operations.
+- Preventing redundant save operations.
+- Providing applications with a restricted database API.
+- Coordinating internal persistence and recovery components.
+
+MarkDB remains the single authority responsible for managing database instances and their operations.
+
+### ADR 0003.002: Managed Database Instances
+
+**V0.1**
+
+MarkDB will maintain a registry of active database instances. Applications opening the same database must receive the same managed instance.
+
+The application-facing interface will support the following database lifecycle operations:
+
+#### `open(name)`
+
+Opens an existing database.
+
+- Accepts a database name or unique identifier.
+- Checks whether the database instance is already open.
+- Returns the existing managed instance if it is already open.
+- Otherwise, initializes and registers the database instance.
+- Does not implicitly create a database.
+
+#### `create(name, type)`
+
+Creates a new database.
+
+- Accepts a database name and database type.
+- Checks whether a database with the requested name already exists.
+- Creates and registers a new database instance if it does not exist.
+- Throws an appropriate error if the database already exists.
+- Does not silently overwrite an existing database.
+
+#### `close(database)`
+
+Closes an open database instance.
+
+- Accepts a database instance or its name.
+- Coordinates pending changes with the save manager.
+- Ensures required persistence operations are completed before closing.
+- Removes the instance from the active registry when it is safe to do so.
+
+#### `delete(database)`
+
+Deletes a database.
+
+- Accepts a database instance or its name.
+- Coordinates with internal management components before deletion.
+- Removes the database and its associated storage according to the deletion policy.
+- Prevents deletion while conflicting operations are in progress.
+
+### ADR 0003.003: Restricted Application API
+
+**V0.1**
+
+Applications will not receive the complete MarkDB manager. Instead, MarkDB will expose a restricted interface through:
 
 ```ts
-markdb.get(path);
-
-markdb.create(path, options);
+const db = markdb.getInstance();
 ```
 
-**`get(path)`**
+This interface provides the operations required to interact with databases without exposing internal management capabilities.
 
-- Retrieves an existing database instance.
-- If the instance is already cached, it returns the same instance.
-- If the database exists but is not loaded, MarkDB initializes it before returning it.
-- It should not create a new database implicitly.
+Internal save, scheduling, persistence, and recovery operations remain under MarkDB's control and are not exposed through the application-facing CRUD API.
 
-**`create(path, options)`**
+### ADR 0003.004: Centralized Mutation Tracking
 
-- Creates a new database at the given path.
-- Accepts `MarkDBOptions` to determine the database format and configuration.
-- Initializes and returns the created database instance.
-- Prevents duplicate instances for the same database path.
+**V0.1**
 
-The exact behavior when a database already exists during a `create()` request remains to be defined.
+MarkDB will centrally track mutations across all open database instances.
 
-### DirtyObject Integration
+Database modifications must be reported to the central manager so it can identify which instances contain pending changes.
 
-DirtyObject is already used by the OnePlugin settings system to track modifications to in-memory objects.
+The mutation tracking mechanism must:
 
-The proposed design is to investigate using DirtyObject with MarkDB database instances.
+- Detect changes made to database data.
+- Identify which database instance was modified.
+- Maintain the dirty state of database instances.
+- Notify the save manager when changes need to be persisted.
 
-- Database data may be wrapped in DirtyObject.
-- Modifications should be detected automatically.
-- When data changes, DirtyObject should inform the main MarkDB instance.
-- MarkDB should use this information to decide which databases need saving.
+Applications should not need to manage the persistence state of individual database instances manually.
 
-This allows applications to modify database data without manually informing MarkDB about every change.
+The internal mutation tracking mechanism may use `DirtyObject` or another suitable implementation. The specific mechanism is not fixed by this decision.
 
-The exact integration remains open for further design, especially for File-format databases.
+### ADR 0003.005: Centralized Save Management
 
-### Write Collection and Persistence
+**V0.1**
 
-MarkDB will use a buffered write mechanism instead of immediately writing every modification to the main database.
+MarkDB will coordinate saving through two internal operations.
 
-Changes will first be collected for a short period and then persisted through a journal.
+#### `save()`
 
-The persistence process will have two stages:
+Initiates a normal managed save cycle.
 
-1. Write pending changes to temporary persistent storage.
-2. Apply those changes to the actual database storage.
+- Checks pending mutations across open database instances.
+- Uses the save scheduler to coordinate continuous saving.
+- Collects pending changes for persistence.
+- Prevents unnecessary duplicate save operations.
 
-**Write Collection:**
+#### `flushSave()`
 
-- Database modifications are collected by MarkDB.
-- Changes may initially remain in an in-memory cache.
-- After a short period, MarkDB writes the collected changes to a persistent journal.
-- The journal may use YAML provided through Obsidian's available APIs or another suitable format.
+Forces pending changes to be processed immediately.
 
-The final journal format has not been decided.
+- Bypasses the normal save scheduling and deduplication delay.
+- Processes pending changes across all open database instances.
+- Waits for the required persistence operations to complete before returning.
 
-**Journal Commit:**
+The OnePlugin runtime will call `flushSave()` during shutdown to ensure pending changes are processed before MarkDB closes.
 
-After a suitable period, MarkDB will process pending journal entries.
+The exact write and recovery procedures are outside the scope of this ADR and belong in the dedicated persistence ADR.
 
-The proposed process is:
+### ADR 0003.006: Shared Data Access
 
-1. Lock the necessary database resources to prevent conflicting operations.
-2. Read pending journal entries.
-3. Prepare the relevant database state.
-4. Apply pending changes to the main database.
-5. Persist the updated database.
-6. Confirm that the write succeeded.
-7. Remove or rotate the successfully committed journal entries.
+**V0.1**
 
-The commit should be atomic where possible.
+Multiple applications may access the same database instance. When one application modifies database data, other applications may still hold outdated values in their local variables or caches.
 
-If the commit fails, the journal entries must remain available for recovery.
+To maintain consistency, the central MarkDB in-memory buffer will remain the single source of truth.
 
-### Startup Recovery
+Applications should retrieve the latest data directly from the central database whenever current information is required. Reads are served from the in-memory buffer rather than requiring each application to read physical storage independently.
 
-Whenever MarkDB initializes, it should check whether pending journal data exists.
+Applications may also register callbacks to receive notifications when database data changes. Notifications are asynchronous and must not be treated as a guarantee that local application state is always current.
 
-If a journal is found, MarkDB should read its entries and apply any changes that have not already been committed.
+The following rules apply:
 
-Recovery should happen before the affected databases become available for normal operations.
+- Read authoritative data directly from MarkDB when current information is required.
+- Use callbacks when an application needs to react to database changes.
+- Applications may maintain local caches when appropriate.
+- Do not rely exclusively on local variables or notifications for data consistency.
+- MarkDB remains the single source of truth.
 
-The proposed process:
+## Runtime Lifecycle
 
-```text
-MarkDB Initialization
-        |
-        v
-   Check Journal
-        |
-        v
-   Journal Exists?
-       /       \
-     Yes        No
-      |          |
-      v          |
- Read Entries    |
-      |          |
-      v          |
- Recover Data    |
-      |          |
-      +-----+----+
-            |
-            v
-  Complete Initialization
-```
+### Initialization
 
-The recovery mechanism must prevent already-committed changes from being applied twice.
+During startup, `OnePluginRuntime` initializes MarkDB by providing its root storage path.
 
-Transaction IDs, sequence numbers, or another suitable mechanism should be investigated for this purpose.
+The initialization process is responsible for:
 
-Journal entries should only be removed after successful commit confirmation.
+1. Validating the provided MarkDB path.
+2. Reading and validating MarkDB metadata and version information.
+3. Initializing the internal manager and database registry.
+4. Initializing the required persistence and storage components.
+5. Performing necessary startup recovery through the WAL manager.
+6. Setting up automatic save scheduling.
 
-### ChunkStream Storage
+After initialization, MarkDB becomes available to the OnePlugin runtime and applications.
 
-At the lowest storage level, MarkDB will use a custom ChunkStream implementation.
+### Runtime
 
-Instead of storing all database data in a single large file, the storage system will use multiple fixed-size files inside a directory.
+During normal operation:
 
-For example:
+1. Applications obtain their restricted database API through `getInstance()`.
+2. Applications open or create databases.
+3. MarkDB returns existing instances or initializes new ones.
+4. Applications read and modify database data.
+5. MarkDB tracks mutations across all open instances.
+6. The save manager schedules and coordinates persistence.
+7. Internal persistence components handle the actual writes.
 
-```text
-database/
-    chunks/
-        000001
-        000002
-        000003
-        000004
-```
+### Shutdown
 
-Each chunk will have a fixed maximum capacity.
-
-Two initial chunk sizes are being considered:
-
-- 8 KB
-- 16 KB
-
-The final size will be selected after considering performance and storage overhead.
-
-**ChunkStream Responsibilities:**
-
-- Reading data from chunks.
-- Writing data to chunks.
-- Handling reads and writes across chunk boundaries.
-- Appending new data.
-- Managing chunk allocation.
-- Moving to the next chunk when the current chunk is full.
-- Managing logical offsets and data lengths.
-
-The purpose is to provide a common read/write interface so higher-level database implementations do not need to manage individual chunk files.
-
-The exact ChunkStream API and chunk metadata structure remain to be designed.
-
-### Database Formats
-
-MarkDB will support three database formats.
-
-**JSON Database:**
-
-- Stores structured JSON data.
-- Provides operations for reading and modifying JSON values.
-- Uses MarkDB's persistence system to manage changes.
-
-**Database Format:**
-
-- Stores structured records and collections.
-- Supports schema-based validation.
-- Provides database-specific operations.
-
-**File Format:**
-
-- Provides direct read and write access to file contents.
-- Does not require content to be interpreted as structured records.
-- Uses the underlying MarkDB storage system where appropriate.
-
-## Runtime Responsibilities
-
-The main MarkDB instance will be owned by `OnePluginRuntime`.
-
-**Startup:**
-
-1. Initialize the settings system.
-2. Create the main MarkDB instance.
-3. Initialize its storage infrastructure.
-4. Check for pending journal entries.
-5. Recover pending changes when necessary.
-6. Provide MarkDB to applications through `ApplicationContext`.
-
-**Runtime:**
-
-1. Applications request database instances through `get()` or `create()`.
-2. MarkDB returns existing instances or initializes new ones.
-3. Changes are tracked.
-4. Pending changes are collected and written to the journal.
-5. MarkDB commits journal entries to the main database.
-
-**Shutdown:**
+During shutdown:
 
 1. Applications are destroyed.
-2. MarkDB processes pending writes.
-3. Remaining changes are persisted where possible.
-4. Database instances and storage resources are closed.
+2. The runtime calls `flushSave()`.
+3. MarkDB processes all pending changes.
+4. Required persistence operations are completed.
+5. MarkDB closes its internal resources.
 
-The exact shutdown behavior when persistence fails remains to be defined.
+If persistence fails, MarkDB must report the failure rather than silently treating pending changes as saved.
 
 ## Alternatives Considered
 
-1. **Direct writes to the main database:** Every modification would immediately update the main database file. Rejected as the proposed design aims to collect changes and reduce unnecessary main database writes.
+1. **Independent database managers:** Each database instance would manage its own lifecycle, mutation tracking, and saving. Rejected because database management and persistence should remain centralized.
 
-2. **Independent persistence for every database instance:** Each instance would manage its own caching and saving process. Rejected because persistence should be centrally managed by MarkDB.
+2. **Exposing the complete MarkDB manager to applications:** Applications would have direct access to internal save and persistence operations. Rejected because applications should not interfere with centralized management.
 
-3. **Single large storage file:** All database data would be stored in one file. The proposed design instead investigates chunk-based storage to manage data through smaller files.
+3. **Independent application database instances:** Each application would maintain its own instance of a shared database. Rejected because this could introduce duplicated state and synchronization problems.
 
-4. **No persistent journal:** Pending changes would remain only in memory until the main database is updated. Rejected because pending modifications should be recoverable after unexpected shutdowns.
+4. **Notification-only data synchronization:** Applications would maintain local copies and rely exclusively on callbacks to synchronize changes. Rejected because asynchronous notifications can be delayed, leaving applications with outdated values.
 
 ## Consequences
 
-- MarkDB becomes responsible for centralized database and persistence management.
-- Multiple applications can reuse the same database instance.
-- DirtyObject may provide automatic change tracking.
-- Changes can be collected before being committed to the main database.
-- Journal data provides a recovery mechanism for pending writes.
-- ChunkStream separates logical database operations from physical storage.
-- JSON, Database, and File formats can share the same underlying storage infrastructure.
-- Persistence and recovery become more complex.
-- Additional storage space is required for journals and chunk metadata.
-- Locking and commit operations must be designed carefully to prevent data loss or duplication.
+### Positive
 
-## Example Structure
+- Centralized management of all database instances.
+- Consistent access to shared database instances.
+- Clear separation between application responsibilities and internal management.
+- Centralized mutation tracking and save coordination.
+- Reduced duplication of database instances.
+- Controlled access through a restricted application API.
+- A single authoritative source of database state.
 
-```text
-src/
-├── main.ts
-├── registry.ts
-└── core/
-    ├── runtime.ts
-    └── markdb/
-        ├── index.ts
-        ├── manager.ts
-        ├── dirty.ts
-        ├── journal/
-        ├── chunkstream/
-        ├── storage/
-        └── formats/
-            ├── json/
-            ├── database/
-            └── file/
-```
+### Trade-offs
 
-This structure is illustrative. Actual file and directory names will be decided during implementation.
+- MarkDB becomes responsible for coordinating multiple internal components.
+- Centralized mutation tracking requires careful concurrency management.
+- Applications must follow the defined API instead of directly controlling persistence.
+- The shared in-memory buffer requires careful handling to prevent uncontrolled mutations.
+- Internal save and recovery mechanisms introduce additional coordination complexity.
 
-## Summary
+## Related ADRs
 
-- Main MarkDB instance → Centralized database and persistence manager.
-- `get(path)` → Retrieves an existing database instance.
-- `create(path, options)` → Creates and returns a database instance.
-- DirtyObject → Proposed change-tracking mechanism.
-- Journal → Temporarily stores pending changes.
-- Recovery → Restores changes that were not successfully committed.
-- ChunkStream → Handles chunk-based reading and writing.
-- JSON DB → Structured JSON storage.
-- Database → Structured records and collections.
-- File DB → Direct file-content access.
+The following decisions are planned as separate ADRs:
 
-Status: Proposed — Not Accepted
+- **ADR 0004:** FileStream Architecture and Chunk-Based Storage.
+- **ADR 0005:** MarkDB Write-Ahead Logging and Recovery Strategy.
+
+These ADRs define the persistence and physical storage mechanisms without duplicating the manager-level decisions made here:
+
+- [ADR 0004: FileStream Architecture and Chunk-Based Storage](./0004-FileStream-Architecture-and-Chunk-Based-Storage.md)
+- [ADR 0005: MarkDB Write-Ahead Logging and Recovery Strategy](./0005-markdb-write-ahead-logging-and-recovery-strategy.md)
+- [ADR 0006: MarkDB Index Management and Synchronization Strategy](./0006-markdb-index-management-and-synchronization-strategy.md)

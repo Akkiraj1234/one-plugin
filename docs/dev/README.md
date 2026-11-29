@@ -19,7 +19,11 @@ Use this index to find setup instructions, development workflows, and the curren
 - [Architecture Overview](../../ARCHITECTURE.md) — The system-level design and links to detailed architecture notes.
 - [Plugin Runtime](Architecture/PLUGIN.md) — The implemented plugin entry point, registry, runtime startup, and shutdown flow.
 - [Application Architecture](Architecture/APPLICATION.md) — Reserved for application-level lifecycle and implementation details.
-- [MarkDB Architecture](Architecture/MARKDB.md) — Reserved for MarkDB storage and data-flow details.
+- [MarkDB Architecture](Architecture/MARKDB.md) — Proposed MarkDB decisions and the historical implementation reference.
 - [Widget Architecture](Architecture/WIDGETS.md) — Reserved for the planned widget communication system.
 
-The Plugin Runtime note reflects the current source. The other architecture files are placeholders until their implementation details are documented.
+The Plugin Runtime note reflects the current source. MarkDB documents proposed decisions; the application and widget notes remain placeholders until their implementation details are documented.
+
+## Historical reference
+
+- [Legacy MarkDB Implementation](legacy/legacy-markdb-implementation.md) — Preserved documentation for the implementation replaced by the proposed MarkDB design.
