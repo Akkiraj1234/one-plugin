@@ -68,10 +68,10 @@ When working on OnePlugin, please follow these guidelines:
 - Add or update tests under `tests/`. Follow existing test conventions and use temporary directories for filesystem tests.
 - Update relevant documentation under `docs/` when behaviour, setup, or workflows change.
 
-For example, if you modify a MarkDB parser, add focused tests under `tests/markdb/` and run:
+For example, if you modify MarkDB storage or recovery, add focused tests under `tests/runtime/` and run:
 
 ```sh
-npm run test:markdb
+npm run test:plugin
 npm run lint
 ```
 

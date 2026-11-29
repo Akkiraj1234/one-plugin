@@ -4,7 +4,7 @@ import type { App, Plugin } from 'obsidian';
 import { OnePluginSettingTab } from './platform/settings/settingstab';
 import { applicationRegistry } from '../registry';
 import { Notice } from 'obsidian';
-import { FakeMarkDb as MarkDb } from './markdb/fake';
+import { MarkDb } from './markdb/maindb';
 
 interface RegistryItems {
 	apps: ApplicationDefinition[];
@@ -93,15 +93,17 @@ export class OnePluginRuntime {
 			const databasePath =
 				typeof configuredDatabasePath === 'string'
 					? configuredDatabasePath
-					: '.OnePlugin/database';
+					: 'OnePlugin/database';
 
 			this.markdb = new MarkDb(this.obsidianApp.vault, databasePath);
+			await this.markdb.initialize();
+			await this.markdb.ensureDefaultDatabase();
 
 			const context: ApplicationContext = {
 				app: this.obsidianApp,
 				plugin: this.plugin,
 				setting: settingContext,
-				markdb: this.markdb,
+				markdb: this.markdb.getInstance(),
 			};
 
 			await this.setupApplications(registry.apps, context);
@@ -149,7 +151,7 @@ export class OnePluginRuntime {
 		}
 
 		try {
-			this.markdb?.close();
+			await this.markdb?.closeManager();
 		} catch (error) {
 			console.error('[OnePlugin] Failed to close MarkDb:', error);
 		}

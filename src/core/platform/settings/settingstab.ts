@@ -124,7 +124,7 @@ export class OnePluginSettingTab extends PluginSettingTab {
 	private readonly plugin: Plugin;
 
 	private dirtyObj?: DirtyObject<Record<string, unknown>>;
-	private saveTimer: ReturnType<typeof setTimeout> | null = null;
+	private saveTimer: number | null = null;
 	private readonly saveDelay = 1500;
 
 	/**

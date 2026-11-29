@@ -63,7 +63,7 @@ When `start()` runs, the runtime:
 
 Applications are allowed to load in parallel. They must not depend on another application's load order or private state.
 
-The shared context currently includes a `FakeMarkDb` placeholder so application code can be written against the future MarkDB service. It does not make MarkDB migration complete. Widget definitions are likewise collected and retained as placeholders, but have no communication API or runtime behaviour yet.
+The shared context includes MarkDB's restricted application API. The runtime owns initialization, WAL recovery, persistence scheduling, and shutdown; applications can only open, create, close, or delete databases. Widget definitions are collected and retained as placeholders, but have no communication API or runtime behaviour yet.
 
 ## Settings
 
@@ -121,7 +121,7 @@ flowchart TD
 
 ## Shutdown
 
-On unload, the runtime calls `destroy()` for every running application. A failure from one app is logged and does not prevent the runtime from destroying the remaining applications. The runtime then flushes pending settings changes, closes MarkDb, and clears its references.
+On unload, the runtime calls `destroy()` for every running application. A failure from one app is logged and does not prevent the runtime from destroying the remaining applications. The runtime then flushes pending settings changes, flushes and closes MarkDB, and clears its references.
 
 ## Build boundary
 

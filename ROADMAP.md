@@ -28,15 +28,19 @@ This document outlines the planned development and release milestones for One-Pl
 - [x] Add runtime tests for independent app loading, shutdown, settings access, and startup or shutdown failures.
 - [x] Check that the runtime matches the [Plugin Runtime Architecture](docs/dev/Architecture/PLUGIN.md) guide.
 - [x] Finish the main settings screen and plugin-wide settings.
-- [ ] Finish connecting MarkDB in `src/core/markdb/` to plugin use:
-    - [ ] Create the default database the first time the plugin starts.
-    - [ ] Define the database's starting structure and data rules (schemas).
-    - [ ] Support creating, reading, updating, and deleting data.
-    - [ ] Check data is valid and give clear errors when something goes wrong.
-    - [ ] Save changes so they are still there after Obsidian restarts.
-    - [ ] Keep the MarkDB tests passing.
-- [ ] Keep the developer guides up to date for the runtime, settings, MarkDB, and development process.
-- [ ] Add tests for changed behavior and make sure existing tests still pass.
+- [ ] Finish integrating MarkDB in `src/core/markdb/` into the plugin:
+    - [x] Implement the central MarkDB manager and database lifecycle. (ADR 0003)
+    - [x] Implement FileStream with ReadStream and WriteStream. (ADR 0004)
+    - [ ] Implement B+ Tree file and application index management. (ADR 0006)
+    - [x] Implement WAL transactions and recovery. (ADR 0005)
+    - [x] Create the default database on the first plugin startup.
+    - [x] Define the database's initial structure, schemas, and data rules.
+    - [x] Implement data creation, reading, updating, and deletion.
+    - [x] Validate data and provide clear errors.
+    - [x] Persist changes and recover data after Obsidian restarts. (ADR 0005)
+    - [x] Add tests for MarkDB and its integration with the plugin.
+- [x] Update the developer guides for MarkDB, runtime, settings, and development.
+- [x] Add tests for changed behavior and ensure existing tests pass.
 
 **Recommended order:** Finish and test the app lifecycle and settings first. Then connect MarkDB and verify its tests.
 

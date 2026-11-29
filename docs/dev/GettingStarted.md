@@ -167,10 +167,10 @@ npm run lint
 npm run build
 ```
 
-For changes involving MarkDB, also run:
+MarkDB tests run as part of the plugin test suite:
 
 ```bash
-npm run test:markdb
+npm run test:plugin
 ```
 
 For development-script changes, run:
@@ -367,7 +367,7 @@ This change makes the parser handle empty values consistently.
 
 ## Testing
 
-- [x] `npm run test:markdb`
+- [x] `npm run test:plugin`
 - [x] `npm run lint`
 - [x] `npm run build`
 - [x] Tested in a separate Obsidian vault

@@ -1,5 +1,5 @@
 import type { App, Plugin } from 'obsidian';
-import type { MarkDb } from './markdb/maindb';
+import type { MarkDbApplicationApi } from './markdb/maindb';
 
 
 // Widget definition is not finalized yet.
@@ -23,7 +23,7 @@ export interface ApplicationContext {
 	app: App;
 	plugin: Plugin;
 	setting: SettingContext;
-	markdb: MarkDb;
+	markdb: MarkDbApplicationApi;
 }
 
 // Defines the metadata and capabilities of an application.

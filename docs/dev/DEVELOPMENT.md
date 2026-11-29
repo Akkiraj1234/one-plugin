@@ -55,7 +55,7 @@ The [script reference](SCRIPTS.md) explains every package command, supported arg
 
 - `src/core/` — app coordination, settings, shared types, and MarkDB.
 - `src/apps/` — user-facing feature implementations and their registrations.
-- `tests/` — automated tests; MarkDB tests are in `tests/markdb/` and script tests in `tests/scripts/`.
+- `tests/` — automated tests; MarkDB and runtime tests are in `tests/runtime/`, and script tests are in `tests/scripts/`.
 - `docs/` — developer guides, user documentation, and architecture decision records.
 - `scripts/` — deployment, changelog, version, and release tooling.
 - Root configuration files — build and lint configuration.
