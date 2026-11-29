@@ -3,7 +3,7 @@
 # ADR 0006: MarkDB Index Management and Synchronization Strategy
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
-> **Status** : Proposed  
+> **Status** : Accepted  
 > **Date** : 29 November 2026  
 > **Decision:** Separate physical FileStream indexing from application-defined indexes, with centralized index lifecycle and persistence management.
 
