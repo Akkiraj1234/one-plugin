@@ -266,7 +266,7 @@ export class OnePluginSettingTab extends PluginSettingTab {
 	 */
 	async flushSave(): Promise<void> {
 		if (this.saveTimer !== null) {
-			clearTimeout(this.saveTimer);
+			window.clearTimeout(this.saveTimer);
 			this.saveTimer = null;
 		}
 
@@ -319,10 +319,10 @@ export class OnePluginSettingTab extends PluginSettingTab {
 	 */
 	private readonly onChange = (change: DirtyChange): void => {
 		if (this.saveTimer !== null) {
-			clearTimeout(this.saveTimer);
+			window.clearTimeout(this.saveTimer);
 		}
 
-		this.saveTimer = setTimeout(() => {
+		this.saveTimer = window.setTimeout(() => {
 			this.saveTimer = null;
 			void this.saveSettings().catch((error) => {
 				console.error('OnePlugin: Failed to save settings.', error);

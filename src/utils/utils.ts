@@ -66,7 +66,7 @@ export function isTrackable(value: unknown): value is object {
         return false;
     }
 
-    const prototype = Object.getPrototypeOf(value);
+    const prototype: unknown = Object.getPrototypeOf(value);
 
     return Array.isArray(value)
         ? prototype === Array.prototype

@@ -20,6 +20,22 @@ interface SharedProxyState {
 
 
 /**
+ * Checks whether a value is a function and narrows its type to a
+ * zero-argument function returning the specified type.
+ *
+ * The runtime check only verifies that the value is callable.
+ * The zero-argument signature and return type are compile-time
+ * expectations, not runtime-validated properties.
+ *
+ * @template T - Expected return type of the function.
+ * @param value - Unknown value to check.
+ * @returns True if the value is a function; otherwise false.
+ */
+function isZeroArgFunction<T>(value: unknown): value is () => T {
+    return typeof value === 'function';
+}
+
+/**
  * Resolves internal helper methods exposed by a DirtyObject Proxy.
  *
  * These helpers provide access to cloned object data, structural comparison,
@@ -37,7 +53,7 @@ function handleProxyFunction<T extends object>(
     target: T,
     property: PropertyKey,
     state: SharedProxyState
-): ((...args: any[]) => unknown) | undefined {
+): ((...args: unknown[]) => unknown) | undefined {
 
     if (property === '___getOrignal') {
         return () => {
@@ -48,13 +64,13 @@ function handleProxyFunction<T extends object>(
     if (property === '___matchProxy') {
         return (other: unknown): boolean => {
             if (other !== null && typeof other === 'object') {
-                const getOriginal = Reflect.get(
+                const getOriginal: unknown = Reflect.get(
                     other,
                     '___getOrignal',
                 );
 
-                if (typeof getOriginal === 'function') {
-                    other = getOriginal.call(other);
+                if (isZeroArgFunction<unknown>(getOriginal)) {
+                    other = getOriginal();
                 }
             }
 
@@ -252,13 +268,13 @@ function createProxy<T extends object>(target: T, state: SharedProxyState, path:
  * });
  */
 function safeDirty<R>(proxy: object, callback: () => R | Promise<R>): Promise<R> {
-    const getState = Reflect.get(proxy, '___getState');
+    const getState: unknown = Reflect.get(proxy, '___getState');
 
-    if (typeof getState !== 'function') {
+    if (!isZeroArgFunction<SharedProxyState>(getState)) {
         throw new TypeError('Invalid DirtyObject proxy.');
     }
 
-    const state = getState() as SharedProxyState;
+    const state = getState();
     return state.mutex.runExclusive(async () => {
         return await callback();
     });

@@ -4,6 +4,9 @@ import { build } from 'esbuild';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+// Provide browser timer APIs for Node.js tests.
+globalThis.window ??= globalThis;
+
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 // Bundle the real plugin/runtime code while replacing Obsidian's UI classes
@@ -23,9 +26,9 @@ const bundle = await build({
     bundle: true,
     platform: 'node',
     format: 'esm',
-	loader: {
-		'.svg': 'text',
-	},
+    loader: {
+        '.svg': 'text',
+    },
     write: false,
     plugins: [{
         name: 'obsidian-test-stub',
@@ -69,7 +72,7 @@ const {
 } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
 // Runtime tests do not need to exercise Obsidian's settings UI rendering.
-OnePluginSettingTab.prototype.display = function () {};
+OnePluginSettingTab.prototype.display = function () { };
 
 function makePlugin(savedData = {}) {
     const saved = [];
