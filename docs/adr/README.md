@@ -11,9 +11,6 @@ ADRs explain **what was decided and why**. Routine implementation details belong
 
 - [ADR 0001: Application Styling and CSS Build Strategy](./0001-application-styling-and-css-build.md)
 - [ADR 0002: Settings State and Change Notifications](./0002-settings-state-and-change-notifications.md)
-
-## Proposed MarkDB ADRs
-
 - [ADR 0003: MarkDB Architecture and Database Management Strategy](./0003-markdb-architecture-and-persistence-strategy.md)
 - [ADR 0004: FileStream Architecture and Chunk-Based Storage](./0004-FileStream-Architecture-and-Chunk-Based-Storage.md)
 - [ADR 0005: MarkDB Write-Ahead Logging and Recovery Strategy](./0005-markdb-write-ahead-logging-and-recovery-strategy.md)
