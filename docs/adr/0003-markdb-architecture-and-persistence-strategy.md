@@ -3,7 +3,7 @@
 # ADR 0003: MarkDB Architecture and Database Management Strategy
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
-> **Status** : Proposed  
+> **Status** : Accepted  
 > **Date** : 29 November 2026  
 > **Decision:** Introduce a centralized MarkDB manager to manage database instances, track mutations, coordinate persistence, and provide applications with a controlled database API.
 

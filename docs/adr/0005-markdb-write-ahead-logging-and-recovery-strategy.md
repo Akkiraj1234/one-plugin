@@ -3,7 +3,7 @@
 # ADR 0005: MarkDB Write-Ahead Logging and Recovery Strategy
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
-> **Status** : Proposed  
+> **Status** : Accepted  
 > **Date** : 29 November 2026  
 > **Plugin Version** : 0.1.5  
 > **Decision:** Introduce a per-database, append-only WAL to preserve pending mutations and recover incomplete database writes.

@@ -3,7 +3,7 @@
 # ADR 0004: FileStream Architecture and Chunk-Based Storage
 
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
-> **Status** : Proposed  
+> **Status** : Accepted  
 > **Date** : 29 November 2026  
 > **Decision:** Use a FileStream system with ReadStream and WriteStream to manage Markdown-based, chunked database storage using a custom text format.
 
