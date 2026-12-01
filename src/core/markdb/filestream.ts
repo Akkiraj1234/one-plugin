@@ -1,5 +1,4 @@
 import type { DataAdapter } from 'obsidian';
-
 import { AsyncMutex } from '@/utils';
 import { MarkDbError } from './errors';
 
@@ -96,6 +95,7 @@ export class FileStream {
 	private readonly mutex = new AsyncMutex();
 	private index: StreamIndex = { revision: 0, totalSize: 0, chunks: [] };
 	private loaded = false;
+	private readonly wal: WAL,
 
 	constructor(private readonly adapter: DataAdapter, private readonly root: string) {
 		this.indexPath = `${root}/index.md`;
