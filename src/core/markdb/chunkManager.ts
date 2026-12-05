@@ -153,4 +153,32 @@ export class ChunkManager {
     get_next_id(id: string): string | null {
         return this.get_node(id).next?.id ?? null;
     }
+
+    /**
+     * Retrieves the chunk ID at the specified logical position.
+     *
+     * Currently uses sequential traversal of the linked list, resulting
+     * in O(n) time complexity.
+     *
+     * This implementation is intentionally kept simple for now.
+     * Future improvements may introduce a more efficient data structure
+     * to achieve O(1) positional lookup.
+     *
+     * @param index - Zero-based logical position of the chunk.
+     * @returns The chunk ID at the specified position, or null if the
+     *          index is invalid or out of bounds.
+     */
+    get_id_at(index: number): string | null {
+        if (!Number.isSafeInteger(index) || index < 0) {
+            return null;
+        }
+
+        let current = this.head;
+
+        for (let i = 0; i < index && current; i++) {
+            current = current.next;
+        }
+
+        return current?.id ?? null;
+    }
 }
