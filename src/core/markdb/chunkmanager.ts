@@ -116,6 +116,25 @@ export class ChunkManager {
     }
 
     /**
+     * Appends a chunk to the logical end of the stream.
+     *
+     * This is also the entry point for creating the first chunk, which has no
+     * predecessor for `appendAfter()` to target.
+     */
+    append(): string {
+        let tail = this.head;
+        if (!tail) {
+            const id = generateKeyBetween(null, null);
+            this.head = { id, next: null };
+            this.positions.set(id, null);
+            return id;
+        }
+
+        while (tail.next) tail = tail.next;
+        return this.appendAfter(tail.id);
+    }
+
+    /**
      * Inserts a new chunk immediately before the specified chunk.
      *
      * A new fractional ID is generated between the current predecessor's

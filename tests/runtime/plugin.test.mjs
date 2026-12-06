@@ -56,6 +56,9 @@ const bundle = await build({
                     export class Plugin {}
                     export class Setting {}
                     export class Notice { constructor(message) { this.message = message; } }
+                    export function normalizePath(value) {
+                        return value.split(String.fromCharCode(92)).join('/').split('/').filter((part) => part && part !== '.').join('/');
+                    }
                 `,
                 loader: 'js',
             }));

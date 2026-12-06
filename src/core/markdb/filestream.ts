@@ -1,4 +1,4 @@
-import type { WAL, WALReader, WALRecord } from "./wal";
+import type { WAL } from "./wal";
 import type { ChunkIndex } from "./indexmanager";
 import type { DataAdapter } from "obsidian";
 import { FileHeader, HEADER_NAMES } from "./utils";
@@ -10,8 +10,27 @@ import { AsyncMutex } from "@/utils";
 import { MarkdbVersion } from ".";
 
 const CHUNK_SIZE = 65_536;
+const BINARY_FALLBACK_PREFIX = "MARKDB-BINARY:";
 const decoder = new TextDecoder("utf-8", { fatal: true });
+const encoder = new TextEncoder();
 type StreamPosition = number | ChunkIndex;
+
+function encodeBytes(bytes: Uint8Array): string {
+	let binary = "";
+	for (let offset = 0; offset < bytes.byteLength; offset += 0x8000) {
+		binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+	}
+	return btoa(binary);
+}
+
+function decodeBytes(value: string): Uint8Array {
+	try {
+		const binary = atob(value);
+		return Uint8Array.from(binary, character => character.charCodeAt(0));
+	} catch {
+		throw MarkDbError.corruptedData("Invalid FileStream WAL payload.");
+	}
+}
 
 
 /**
@@ -79,10 +98,14 @@ type StreamPosition = number | ChunkIndex;
 export class FileStream {
 	private readonly indexPath: string;
 	private readonly chunksPath: string;
+	private readonly walPath: string;
 	private readonly mutex = new AsyncMutex();
 	private chunkManager!: ChunkManager;
 	private indexManager!: IndexManager;
 	private wal!: WAL;
+	private readonly pendingChunks = new Map<string, Uint8Array>();
+	private readonly pendingDeletes = new Set<string>();
+	private initialized = false;
 
 	/**
 	 * Creates an uninitialized FileStream instance.
@@ -91,16 +114,13 @@ export class FileStream {
 	 * Component initialization and filesystem discovery are performed separately
 	 * by initialize().
 	 *
-	 * Instances must be created through the appropriate construction flow
-	 * because this constructor is private.
-	 *
 	 * @param adapter - Obsidian DataAdapter used for physical storage operations.
 	 * @param root - Root directory containing this FileStream's storage files.
 	 */
-	private constructor(readonly adapter: DataAdapter, private readonly root: string) {
+	constructor(readonly adapter: DataAdapter, private readonly root: string) {
 		this.indexPath = `${root}/index.md`;
 		this.chunksPath = `${root}/chunks`;
-
+		this.walPath = `${root}/.wal/filestream.wal`;
 	}
 
 	/**
@@ -126,6 +146,9 @@ export class FileStream {
 	 * or the required components cannot be initialized.
 	 */
 	async initialize(): Promise<void> {
+		if (this.initialized) return;
+		if (!(await this.adapter.exists(this.root))) await this.adapter.mkdir(this.root);
+		if (!(await this.adapter.exists(this.chunksPath))) await this.adapter.mkdir(this.chunksPath);
 		const ids = await this.getAllChunksIds(this.chunksPath);
 		this.wal = new MarkDbWAL(this.adapter);
 		this.chunkManager = new ChunkManager(ids);
@@ -135,13 +158,10 @@ export class FileStream {
 			this.adapter,
 			this.mutex,
 			this.wal
-		)
-
-		// look for recover here and call recovery
-		// wal should have a function which return
-		// entry by its enrty type so we can pass it to
-		// index manager and other
-		// then filestream will recover itself
+		);
+		await this.recover();
+		await this.indexManager.loadIndex();
+		this.initialized = true;
 	}
 
 	/**
@@ -186,7 +206,12 @@ export class FileStream {
 	 * @throws {MarkDbError} INVALID_ARGUMENT if the requested byte range splits
 	 * a UTF-8 character.
 	 */
-	async read(position: StreamPosition, length: number): Promise<string> {
+	async read(position: StreamPosition = 0, length?: number): Promise<string> {
+		await this.initialize();
+		if (length === undefined) {
+			const start = typeof position === "number" ? position : this.resolvePosition(position);
+			length = (await this.getOffset()) - start;
+		}
 		if (!Number.isSafeInteger(length) || length < 0) {
 			throw MarkDbError.invalidArgument(
 				"Length must be a non-negative safe integer."
@@ -231,46 +256,7 @@ export class FileStream {
 
 			if (length === 0) return "";
 
-			const chunkIndex = Math.floor(offset / CHUNK_SIZE);
-			const result: Uint8Array[] = [];
-			let current = this.chunkManager.get_id_at(chunkIndex);
-			let localOffset = offset % CHUNK_SIZE;
-			let remaining = length;
-
-			while (current !== null && remaining > 0) {
-				const segmentLength = Math.min(
-					remaining,
-					CHUNK_SIZE - localOffset
-				);
-				const segment = new Uint8Array(segmentLength);
-				const payload = await this.readChunk(current);
-				const payloadStart = Math.min(localOffset, payload.byteLength);
-				const payloadEnd = Math.min(
-					localOffset + segmentLength,
-					payload.byteLength
-				);
-
-				if (payloadEnd > payloadStart) {
-					segment.set(
-						payload.subarray(payloadStart, payloadEnd),
-						payloadStart - localOffset
-					);
-				}
-
-				result.push(segment);
-				remaining -= segmentLength;
-				localOffset = 0;
-				current = this.chunkManager.get_next_id(current);
-			}
-
-			const totalLength = result.reduce((sum, part) => sum + part.length, 0);
-			const combined = new Uint8Array(totalLength);
-
-			let cursor = 0;
-			for (const part of result) {
-				combined.set(part, cursor);
-				cursor += part.length;
-			}
+			const combined = await this.readBytes(offset, length);
 
 			try {
 				return decoder.decode(combined);
@@ -297,27 +283,37 @@ export class FileStream {
 	 * @throws {MarkDbError} If the offset or data is invalid.
 	 * @throws {MarkDbError} If a target chunk cannot be accessed or written.
 	 */
-	async write(offset: StreamPosition, data: string): Promise<void> {
-		// its find the offset first then from start to lenght of data
-		//  in bytes write  in chunks acording to the size
-		// but insted of writing its overwrite them but not phsyclaly cashe it
-		// before cash its save in wal then cashed it
+	async write(data: string): Promise<void>;
+	async write(offset: StreamPosition, data: string): Promise<void>;
+	async write(offsetOrData: StreamPosition | string, value?: string): Promise<void> {
+		await this.initialize();
+		const replace = typeof offsetOrData === "string";
+		const offset = replace ? 0 : offsetOrData;
+		const data = replace ? offsetOrData : value;
+		if (typeof data !== "string") throw MarkDbError.invalidArgument("Data must be a string.");
 
-		// now at flush it be save
-		// or when the cashse data for that enetry is removed save it on phsycal file
-		// update chunk manager and all index maager too
+		await this.mutex.runExclusive(async () => {
+			if (replace) await this.replaceAll(encoder.encode(data));
+			else await this.overwrite(offset, encoder.encode(data));
+		});
+		await this.flush();
 	}
 
-	// same as write but its shift the bytes and so index should be change too
-	// for that file bytes and also file name changes happen since new file
-	// will be appended after
 	async shiftWrite(offset: StreamPosition, data: string): Promise<void> {
-		// shift write is same as write but differnce is that
-		// if the given offset has already content it will shift them 
-		// and write in placec and shift means overrirting on whitespace for tha file
-		// and if its encounder a content that be shift too and if its 
-		// overflow the file its add a new file next to the file and write there
-		// follow same wal rules and cahse rules
+		await this.initialize();
+		if (typeof data !== "string") throw MarkDbError.invalidArgument("Data must be a string.");
+		await this.mutex.runExclusive(async () => {
+			const position = this.resolvePosition(offset);
+			const existing = await this.readBytes(0, await this.getOffsetLocked());
+			if (position > existing.byteLength) throw MarkDbError.invalidArgument("Stream offset is beyond the end of the stream.");
+			const inserted = encoder.encode(data);
+			const next = new Uint8Array(existing.byteLength + inserted.byteLength);
+			next.set(existing.subarray(0, position));
+			next.set(inserted, position);
+			next.set(existing.subarray(position), position + inserted.byteLength);
+			await this.replaceAll(next);
+		});
+		await this.flush();
 	}
 
 	/**
@@ -336,7 +332,7 @@ export class FileStream {
 	 * @throws {MarkDbError} If the data cannot be encoded or stored.
 	 */
 	async append(data: string): Promise<void> {
-		// append is same as shift just its write at last of chunk stream
+		await this.shiftWrite(await this.getOffset(), data);
 	}
 
 	/**
@@ -353,7 +349,8 @@ export class FileStream {
 	 * @throws {MarkDbError} If the stream position cannot be determined.
 	 */
 	async getOffset(): Promise<number> {
-		// as written in jsdocs
+		await this.initialize();
+		return this.mutex.runExclusive(() => this.getOffsetLocked());
 	}
 
 	/**
@@ -373,9 +370,44 @@ export class FileStream {
 	 * @throws {MarkDbError} If pending changes cannot be persisted.
 	 */
 	async flush(): Promise<void> {
-		// save all pending saves safely no need wal here since all write
-		// opertaon uses wal all of them should use adapter.process and 
-		// make sure even indexmanager uses adapter.process okay 
+		await this.initialize();
+		await this.mutex.runExclusive(async () => {
+			if (this.pendingChunks.size === 0 && this.pendingDeletes.size === 0) return;
+			if (await this.adapter.exists(this.walPath)) await this.recover();
+			await this.wal.create(`${this.root}/.wal`, "filestream");
+			let reader: Awaited<ReturnType<WAL["get"]>> | undefined;
+			try {
+				for (const [chunkId, payload] of this.pendingChunks) {
+					await this.wal.append({ type: "FILESTREAM_CHUNK", action: "UPDATE", path: chunkId, data: encodeBytes(payload) });
+				}
+				for (const chunkId of this.pendingDeletes) {
+					await this.wal.append({ type: "FILESTREAM_CHUNK", action: "DELETE", path: chunkId, data: "" });
+				}
+				reader = await this.wal.get();
+				const commitId = reader.getHeader().commitId;
+				await reader.close();
+				reader = undefined;
+				for (const [chunkId, payload] of this.pendingChunks) await this.writeChunk(chunkId, payload, commitId);
+				for (const chunkId of this.pendingDeletes) {
+					const path = `${this.chunksPath}/${chunkId}.md`;
+					if (await this.adapter.exists(path)) await this.adapter.remove(path);
+				}
+				this.pendingChunks.clear();
+				this.pendingDeletes.clear();
+			} catch (error) {
+				this.wal = new MarkDbWAL(this.adapter);
+				throw error;
+			} finally {
+				if (reader) await reader.close();
+			}
+			try {
+				await this.wal.close();
+			} catch (error) {
+				// Test adapters and some non-Obsidian hosts do not expose trash APIs.
+				if (await this.adapter.exists(this.walPath)) await this.adapter.remove(this.walPath);
+				else throw error;
+			}
+		});
 	}
 
 	/**
@@ -392,7 +424,8 @@ export class FileStream {
 	 * Returns the byte position immediately after the header newline.
 	 * The returned offset can be used to extract the physical payload.
 	 *
-	 * Payload UTF-8 validation is performed separately by readChunk().
+	 * The stream validates UTF-8 only after the requested logical range has
+	 * been assembled, because a character may span physical chunk files.
 	 *
 	 * @param bytes - Complete physical chunk file contents.
 	 * @param chunkId - Chunk identifier used to provide contextual error messages.
@@ -466,14 +499,158 @@ export class FileStream {
 	 * @throws {MarkDbError} If a recorded operation cannot be processed.
 	 */
 	private async recover(): Promise<void> {
+		if (!(await this.adapter.exists(this.walPath))) return;
+		const reader = new MarkDbWALReader(this.adapter);
+		try {
+			await reader.load(this.walPath);
+			const commitId = reader.getHeader().commitId;
+			for (const record of await reader.read()) {
+				if (record.type !== "FILESTREAM_CHUNK") continue;
+				if (record.action === "DELETE") {
+					const path = `${this.chunksPath}/${record.path}.md`;
+					if (await this.adapter.exists(path)) await this.adapter.remove(path);
+					continue;
+				}
+				if (record.action !== "CREATE" && record.action !== "UPDATE") {
+					throw MarkDbError.corruptedData("Invalid FileStream WAL action.");
+				}
+				await this.writeChunk(record.path, decodeBytes(record.data), commitId);
+			}
+		} catch (error) {
+			if (error instanceof MarkDbError) throw error;
+			throw MarkDbError.recoveryFailed("Failed to recover FileStream.", error);
+		} finally {
+			await reader.close();
+		}
+		await this.adapter.remove(this.walPath);
+		this.chunkManager = new ChunkManager(await this.getAllChunksIds(this.chunksPath));
+	}
 
+	private resolvePosition(position: StreamPosition): number {
+		if (typeof position === "number") {
+			if (!Number.isSafeInteger(position) || position < 0) throw MarkDbError.invalidArgument("Invalid stream offset.");
+			return position;
+		}
+		if (!position || typeof position.chunkId !== "string" || !position.chunkId || !Number.isSafeInteger(position.offset) || position.offset < 0 || position.offset >= CHUNK_SIZE) {
+			throw MarkDbError.invalidArgument("Invalid chunk index.");
+		}
+		const index = this.chunkManager.get_index_by_id(position.chunkId);
+		if (index === null) throw MarkDbError.notFound(`Chunk "${position.chunkId}" not found.`);
+		return (index * CHUNK_SIZE) + position.offset;
+	}
+
+	private async getOffsetLocked(): Promise<number> {
+		let index = 0;
+		let id = this.chunkManager.get_id_at(index);
+		if (id === null) return 0;
+		while (this.chunkManager.get_next_id(id) !== null) {
+			id = this.chunkManager.get_next_id(id)!;
+			index += 1;
+		}
+		return (index * CHUNK_SIZE) + (await this.getChunkPayload(id)).byteLength;
+	}
+
+	private async readBytes(offset: number, length: number): Promise<Uint8Array> {
+		const result: Uint8Array[] = [];
+		let current = this.chunkManager.get_id_at(Math.floor(offset / CHUNK_SIZE));
+		let localOffset = offset % CHUNK_SIZE;
+		let remaining = length;
+		while (current !== null && remaining > 0) {
+			const segmentLength = Math.min(remaining, CHUNK_SIZE - localOffset);
+			const segment = new Uint8Array(segmentLength);
+			const payload = await this.getChunkPayload(current);
+			const end = Math.min(payload.byteLength, localOffset + segmentLength);
+			if (end > localOffset) segment.set(payload.subarray(localOffset, end));
+			result.push(segment);
+			remaining -= segmentLength;
+			localOffset = 0;
+			current = this.chunkManager.get_next_id(current);
+		}
+		const combined = new Uint8Array(result.reduce((size, part) => size + part.byteLength, 0));
+		let cursor = 0;
+		for (const part of result) { combined.set(part, cursor); cursor += part.byteLength; }
+		return combined;
+	}
+
+	private async overwrite(position: StreamPosition, data: Uint8Array): Promise<void> {
+		const offset = this.resolvePosition(position);
+		if (!Number.isSafeInteger(offset + data.byteLength)) throw MarkDbError.invalidArgument("Write range exceeds safe integer limit.");
+		let written = 0;
+		let index = Math.floor(offset / CHUNK_SIZE);
+		let localOffset = offset % CHUNK_SIZE;
+		while (written < data.byteLength) {
+			const id = await this.ensureChunk(index);
+			const payload = await this.getChunkPayload(id);
+			const length = Math.min(data.byteLength - written, CHUNK_SIZE - localOffset);
+			const next = new Uint8Array(Math.max(payload.byteLength, localOffset + length));
+			next.set(payload);
+			next.set(data.subarray(written, written + length), localOffset);
+			this.stageChunk(id, next);
+			written += length;
+			index += 1;
+			localOffset = 0;
+		}
+	}
+
+	private async replaceAll(data: Uint8Array): Promise<void> {
+		const oldIds: string[] = [];
+		for (let index = 0, id = this.chunkManager.get_id_at(0); id !== null; index += 1, id = this.chunkManager.get_id_at(index)) oldIds.push(id);
+		this.chunkManager = new ChunkManager();
+		this.pendingChunks.clear();
+		for (const id of oldIds) this.pendingDeletes.add(id);
+		for (let offset = 0; offset < data.byteLength;) {
+			const id = this.chunkManager.append();
+			const end = Math.min(offset + CHUNK_SIZE, data.byteLength);
+			this.stageChunk(id, data.slice(offset, end));
+			offset = end;
+		}
+	}
+
+	private async ensureChunk(index: number): Promise<string> {
+		let id = this.chunkManager.get_id_at(index);
+		while (id === null) {
+			this.chunkManager.append();
+			id = this.chunkManager.get_id_at(index);
+		}
+		return id;
+	}
+
+	private stageChunk(chunkId: string, payload: Uint8Array): void {
+		if (payload.byteLength > CHUNK_SIZE) throw MarkDbError.invalidArgument("Chunk payload exceeds logical capacity.");
+		this.pendingDeletes.delete(chunkId);
+		this.pendingChunks.set(chunkId, payload);
+	}
+
+	private async getChunkPayload(chunkId: string): Promise<Uint8Array> {
+		return this.pendingChunks.get(chunkId) ?? this.readChunk(chunkId);
+	}
+
+	private async writeChunk(chunkId: string, payload: Uint8Array, commitId: string): Promise<void> {
+		let header = FileHeader.create(HEADER_NAMES.CHUNK, MarkdbVersion, commitId, 0).serialize();
+		let size = encoder.encode(header).byteLength + payload.byteLength;
+		while (true) {
+			header = FileHeader.create(HEADER_NAMES.CHUNK, MarkdbVersion, commitId, size).serialize();
+			const nextSize = encoder.encode(header).byteLength + payload.byteLength;
+			if (nextSize === size) break;
+			size = nextSize;
+		}
+		const bytes = new Uint8Array(encoder.encode(header).byteLength + payload.byteLength);
+		bytes.set(encoder.encode(header));
+		bytes.set(payload, encoder.encode(header).byteLength);
+		try {
+			const adapter = this.adapter as DataAdapter & { writeBinary?: (path: string, data: ArrayBuffer) => Promise<void> };
+			if (adapter.writeBinary) await adapter.writeBinary(`${this.chunksPath}/${chunkId}.md`, bytes.buffer);
+			else await this.adapter.write(`${this.chunksPath}/${chunkId}.md`, `${BINARY_FALLBACK_PREFIX}${encodeBytes(bytes)}`);
+		}
+		catch (error) { throw MarkDbError.io(`Failed to write chunk "${chunkId}".`, error); }
 	}
 
 	/**
 	 * Reads and validates a physical chunk file.
 	 *
 	 * Reads the complete chunk file as raw binary data, validates its header,
-	 * extracts the payload, and verifies that the payload contains valid UTF-8.
+	 * extracts the payload as raw bytes. UTF-8 is validated after the requested
+	 * logical byte range has been assembled, because a character may span files.
 	 *
 	 * The payload is returned as bytes rather than a JavaScript string so
 	 * callers can perform byte-oriented stream operations without introducing
@@ -489,25 +666,24 @@ export class FileStream {
 	private async readChunk(chunkId: string): Promise<Uint8Array> {
 		const path = `${this.chunksPath}/${chunkId}.md`;
 
-		let buffer: ArrayBuffer;
+		let bytes: Uint8Array;
 
 		try {
-			buffer = await this.adapter.readBinary(path);
+			const adapter = this.adapter as DataAdapter & { readBinary?: (path: string) => Promise<ArrayBuffer> };
+			if (adapter.readBinary) {
+				bytes = new Uint8Array(await adapter.readBinary(path));
+			} else {
+				const content = await this.adapter.read(path);
+				bytes = content.startsWith(BINARY_FALLBACK_PREFIX)
+					? decodeBytes(content.slice(BINARY_FALLBACK_PREFIX.length))
+					: encoder.encode(content);
+			}
 		} catch (error) {
 			throw MarkDbError.io(`Failed to read chunk "${chunkId}".`, error);
 		}
 
-		const bytes = new Uint8Array(buffer);
 		const payloadOffset = this.validateHeader(bytes, chunkId);
 		const payload = bytes.slice(payloadOffset);
-
-		try {
-			decoder.decode(payload);
-		} catch {
-			throw MarkDbError.corruptedData(
-				`Chunk "${chunkId}" contains invalid UTF-8.`
-			);
-		}
 
 		return payload;
 	}
