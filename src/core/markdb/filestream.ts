@@ -1,331 +1,460 @@
-import type { DataAdapter } from 'obsidian';
-import { AsyncMutex } from '@/utils';
-import { MarkDbError } from './errors';
+import type { DataAdapter } from "obsidian";
+import { ChunkManager } from "./chunkManager";
+import { MarkDbError } from "./errors";
+import { AsyncMutex } from "@/utils";
+import { MarkdbVersion } from ".";
 
-const CHUNK_HEADER = 'MARKDB-CHUNK | v1\n';
-const INDEX_HEADER = 'FILESTREAM-INDEX | v1';
-const MAX_FILE_SIZE = 65_536;
-const encoder = new TextEncoder();
+const CHUNK_HEADER = "CHUNK_HEADER";
+const INDEX_HEADER = "INDEX_HEADER";
+const CHUNK_SIZE = 65_536;
+const decoder = new TextDecoder("utf-8", { fatal: true });
 
-interface Chunk {
-	id: string;
+
+type FileStreamName =
+	typeof CHUNK_HEADER |
+	typeof INDEX_HEADER;
+
+interface FileStreamHeader {
+	name: FileStreamName;
+	version: string;
+	fileSize: number;
+	commitID: string;
+}
+
+type ChunkIndex = {
+	chunkId: string;
 	offset: number;
-	size: number;
-	path: string;
+};
+
+type StreamPosition =
+	number |
+	ChunkIndex;
+
+/**
+ * Generates a serialized FileStream header.
+ *
+ * The header contains the file type, MarkDB format version, current file size,
+ * and commit identifier. Each field is separated by a pipe (`|`), and the
+ * header is terminated with a newline character.
+ *
+ * @param name - The type of FileStream, either CHUNK_HEADER or INDEX_HEADER.
+ * @param file_size - The current size of the file in bytes.
+ * @param commitID - The identifier of the commit associated with the file.
+ * @returns A serialized header string terminated with a newline character.
+ */
+function generateHeader(name: FileStreamName, file_size: number, commitID: string): string {
+	return `${name} | ${MarkdbVersion} | ${file_size} | ${commitID}\n`
 }
 
-interface StreamIndex {
-	revision: number;
-	totalSize: number;
-	chunks: Chunk[];
-}
+/**
+ * Parses and validates a serialized FileStream header.
+ *
+ * Extracts the file type, format version, file size, and commit identifier
+ * from the provided header string.
+ *
+ * The parser validates the field count, required fields, supported file type,
+ * and file size before returning the parsed header.
+ *
+ * @param raw_text - The serialized FileStream header to parse.
+ * @returns A validated FileStreamHeader containing the extracted metadata.
+ * @throws {MarkDbError} Throws CORRUPTED_DATA if the header is malformed,
+ * contains missing fields, has an unsupported file type, or contains
+ * an invalid file size.
+ */
+function parse_header(raw_text: string): FileStreamHeader {
+	const data = raw_text.trim().split("|").map(x => x.trim());
 
-const byteLength = (value: string): number => encoder.encode(value).byteLength;
-
-function escapeField(value: string): string {
-	return value.replaceAll('\\', '\\\\').replaceAll('|', '\\|').replaceAll('\n', '\\n');
-}
-
-function unescapeField(value: string): string {
-	let result = '';
-	for (let index = 0; index < value.length; index += 1) {
-		if (value[index] === '\\' && index + 1 < value.length) {
-			index += 1;
-			result += value[index] === 'n' ? '\n' : value[index];
-		} else result += value[index];
+	if (data.length !== 4) {
+		throw MarkDbError.corruptedData("Corrupted header: invalid field count");
 	}
-	return result;
-}
 
-function fields(line: string): string[] {
-	const values: string[] = [];
-	let field = '';
-	let escaped = false;
-	for (const character of line) {
-		if (escaped) {
-			field += `\\${character}`;
-			escaped = false;
-		} else if (character === '\\') escaped = true;
-		else if (character === '|') {
-			values.push(unescapeField(field.trim()));
-			field = '';
-		} else field += character;
+	const [name, version, fileSize, commitID] = data;
+	const parsedFileSize = Number(fileSize);
+
+	if (!name || !version || !fileSize || !commitID) {
+		throw MarkDbError.corruptedData("Corrupted header: missing fields");
 	}
-	if (escaped) throw new MarkDbError('Invalid FileStream index escape sequence.');
-	values.push(unescapeField(field.trim()));
-	return values;
-}
 
-function wrap(language: string, contents: string): string {
-	return ['```' + language, contents, '```'].join('\n');
-}
-
-function unwrap(language: string, value: string): string {
-	const prefix = `\`\`\`${language}\n`;
-	const suffix = '\n```';
-	if (!value.startsWith(prefix) || !value.endsWith(suffix)) {
-		throw new MarkDbError(`Invalid ${language} storage wrapper.`);
+	if (name !== CHUNK_HEADER && name !== INDEX_HEADER) {
+		throw MarkDbError.corruptedData("Corrupted header: invalid file type");
 	}
-	return value.slice(prefix.length, -suffix.length);
-}
 
-function splitAtUtf8Boundaries(value: string, capacity: number): string[] {
-	const chunks: string[] = [];
-	let chunk = '';
-	let size = 0;
-	for (const character of value) {
-		const characterSize = byteLength(character);
-		if (characterSize > capacity) throw new MarkDbError('A character exceeds the FileStream chunk capacity.');
-		if (size + characterSize > capacity && chunk) {
-			chunks.push(chunk);
-			chunk = '';
-			size = 0;
-		}
-		chunk += character;
-		size += characterSize;
+	if (!Number.isSafeInteger(parsedFileSize) || parsedFileSize < 0) {
+		throw MarkDbError.corruptedData("Corrupted header: invalid file size");
 	}
-	if (chunk) chunks.push(chunk);
-	return chunks;
+
+	return { name, version, fileSize: parsedFileSize, commitID };
 }
 
-/** Markdown-backed logical UTF-8 stream. Physical layout is private to MarkDB. */
+
+/**
+ * Provides low-level read and write access to MarkDB's continuous,
+ * chunk-backed storage stream.
+ *
+ * FileStream presents multiple physical chunk files as one logical
+ * address space. It handles position resolution, chunk traversal,
+ * byte-level reading and writing, and physical file access.
+ *
+ * ## Addressing
+ *
+ * Positions use a ChunkIndex:
+ *
+ * {
+ *     chunkId: string;
+ *     offset: number;
+ * }
+ *
+ * ChunkIndex provides a stable reference to a physical chunk and a
+ * relative byte position. Every chunk occupies a fixed CHUNK_SIZE logical
+ * slot, independently of its physical payload length.
+ *
+ * ## Encoding
+ *
+ * All logical offsets and lengths are measured in UTF-8 bytes,
+ * not characters or JavaScript UTF-16 code units.
+ *
+ * FileStream handles UTF-8 encoding and decoding when interacting
+ * with the string-based storage adapter.
+ *
+ * ## Responsibilities
+ *
+ * FileStream is responsible for:
+ * - Reading and writing across chunk boundaries.
+ * - Resolving global offsets and chunk-relative positions.
+ * - Accessing physical chunk files.
+ * - Maintaining a continuous logical stream over multiple chunks.
+ * - Validating chunk headers and persisted chunk data.
+ * - Synchronizing operations where required.
+ *
+ * FileStream does NOT manage:
+ * - Database records or their layouts.
+ * - Record allocation or free-space management.
+ * - Index structures or index synchronization.
+ * - Record reorganization or movement.
+ * - The meaning or interpretation of stored data.
+ *
+ * These responsibilities belong to the database and its
+ * associated managers.
+ *
+ * ## Chunk management
+ *
+ * ChunkManager owns chunk identities and their ordering.
+ * FileStream relies on it to locate chunks and traverse the stream.
+ *
+ * Physical chunk files are storage containers. FileStream does not
+ * interpret their contents or decide how the database should use
+ * available storage regions.
+ *
+ * @remarks
+ * This class is intentionally a low-level storage abstraction.
+ * Its goal is to provide continuous byte-oriented access without
+ * coupling storage operations to database-level implementation details.
+ */
 export class FileStream {
 	private readonly indexPath: string;
 	private readonly chunksPath: string;
 	private readonly mutex = new AsyncMutex();
-	private index: StreamIndex = { revision: 0, totalSize: 0, chunks: [] };
-	private loaded = false;
-	private readonly wal: WAL,
+	private chunkManager!: ChunkManager;
 
-	constructor(private readonly adapter: DataAdapter, private readonly root: string) {
+	/**
+	 * Creates a FileStream instance with the provided storage adapter and root directory.
+	 *
+	 * Initializes the paths used for the index and chunk storage directories,
+	 * and creates a WAL writer associated with the provided adapter.
+	 *
+	 * This constructor is private. Instances must be created through the
+	 * appropriate initialization flow.
+	 *
+	 * @param adapter - Obsidian DataAdapter used for filesystem operations.
+	 * @param root - Root directory where FileStream data is stored.
+	 */
+	private constructor(readonly adapter: DataAdapter, private readonly root: string) {
 		this.indexPath = `${root}/index.md`;
 		this.chunksPath = `${root}/chunks`;
+
 	}
 
-	async read(start = 0, length?: number): Promise<string> {
-		await this.load();
-		if (!Number.isSafeInteger(start) || start < 0 || (length !== undefined && (!Number.isSafeInteger(length) || length < 0))) {
-			throw new MarkDbError('FileStream ranges must use non-negative safe integers.');
+	/**
+	 * Creates and initializes a FileStream instance.
+	 *
+	 * Loads existing chunk IDs from the filesystem and initializes
+	 * the ChunkManager before returning the instance.
+	 *
+	 * @param adapter - Obsidian data adapter.
+	 * @param root - Root directory of the FileStream.
+	 * @returns An initialized FileStream instance.
+	 */
+	async initialize(): Promise<void> {
+		const ids = await this.getAllChunksIds(this.chunksPath);
+		this.chunkManager = new ChunkManager(ids);
+	}
+
+	/**
+	 * Reads a continuous range of bytes from the FileStream.
+	 *
+	 * The starting position can be a global logical byte offset or a
+	 * ChunkIndex containing a physical chunk ID and a byte offset within that
+	 * chunk. ChunkIndex remains stable when chunks are inserted before it.
+	 *
+	 * ## Reading behaviour
+	 *
+	 * - Reads are performed continuously across chunk boundaries.
+	 * - Chunk boundaries use fixed CHUNK_SIZE logical slots.
+	 * - Missing payload bytes within an existing slot are returned as zero bytes.
+	 * - FileStream does not interpret, organize, or validate database records.
+	 *   Those responsibilities belong to the database layer.
+	 * - Reading stops when the requested length is satisfied or no subsequent
+	 *   chunk exists.
+	 * - If the requested range extends beyond the available chunks, the
+	 *   available bytes are returned.
+	 *
+	 * ## Encoding
+	 *
+	 * All offsets and lengths are measured in UTF-8 bytes, not characters
+	 * or JavaScript UTF-16 code units.
+	 *
+	 * The returned data is decoded as UTF-8. Invalid UTF-8 sequences cause
+	 * decoding to fail because the decoder uses fatal mode.
+	 *
+	 * ## Concurrency
+	 *
+	 * Position resolution and chunk traversal run under the FileStream mutex.
+	 *
+	 * @param position - Global logical byte offset or stable chunk-relative position.
+	 * @param length - Number of bytes to read.
+	 *
+	 * @returns The decoded UTF-8 content read from the stream.
+	 *
+	 * @throws {MarkDbError} If the position or length is invalid.
+	 * @throws {MarkDbError} If the referenced chunk does not exist.
+	 * @throws {MarkDbError} If the requested range exceeds the safe integer limit.
+	 * @throws {MarkDbError} If a referenced chunk cannot be resolved or read.
+	 * @throws {MarkDbError} If the byte range splits a UTF-8 character.
+	 */
+	async read(position: StreamPosition, length: number): Promise<string> {
+		if (!Number.isSafeInteger(length) || length < 0) {
+			throw MarkDbError.invalidArgument(
+				"Length must be a non-negative safe integer."
+			);
 		}
-		const end = Math.min(this.index.totalSize, length === undefined ? this.index.totalSize : start + length);
-		if (start >= end) return '';
-		let result = '';
-		for (const chunk of this.index.chunks) {
-			const chunkEnd = chunk.offset + chunk.size;
-			if (chunkEnd <= start || chunk.offset >= end) continue;
-			const payload = await this.readChunk(chunk);
-			let position = chunk.offset;
-			for (const character of payload) {
-				const characterEnd = position + byteLength(character);
-				if (characterEnd > start && position < end) result += character;
-				position = characterEnd;
+
+		if (typeof position === "number") {
+			if (!Number.isSafeInteger(position) || position < 0) {
+				throw MarkDbError.invalidArgument("Invalid stream offset.");
 			}
+		} else if (
+			!position ||
+			typeof position.chunkId !== "string" ||
+			position.chunkId.length === 0 ||
+			!Number.isSafeInteger(position.offset) ||
+			position.offset < 0 ||
+			position.offset >= CHUNK_SIZE
+		) {
+			throw MarkDbError.invalidArgument("Invalid chunk index.");
 		}
-		return result;
-	}
 
-	async write(value: string): Promise<void> {
-		await this.replace(0, await this.size(), value);
-	}
+		return this.mutex.runExclusive(async () => {
+			if (!this.chunkManager) {
+				throw MarkDbError.invalidArgument("FileStream is not initialized.");
+			}
 
-	async replace(start: number, length: number, value: string): Promise<void> {
-		await this.mutex.runExclusive(async () => {
-			await this.load();
-			const current = await this.read();
-			const before = this.sliceAtBytes(current, 0, start);
-			const after = this.sliceAtBytes(current, start + length);
-			await this.publish(`${before}${value}${after}`);
+			let offset: number;
+			if (typeof position === "number") {
+				offset = position;
+			} else {
+				const chunkIndex = this.chunkManager.get_index_by_id(position.chunkId);
+				if (chunkIndex === null) {
+					throw MarkDbError.notFound(`Chunk "${position.chunkId}" not found.`);
+				}
+
+				offset = (chunkIndex * CHUNK_SIZE) + position.offset;
+			}
+
+			if (!Number.isSafeInteger(offset + length)) {
+				throw MarkDbError.invalidArgument("Read range exceeds safe integer limit.");
+			}
+
+			if (length === 0) return "";
+
+			const chunkIndex = Math.floor(offset / CHUNK_SIZE);
+			const result: Uint8Array[] = [];
+			let current = this.chunkManager.get_id_at(chunkIndex);
+			let localOffset = offset % CHUNK_SIZE;
+			let remaining = length;
+
+			while (current !== null && remaining > 0) {
+				const segmentLength = Math.min(
+					remaining,
+					CHUNK_SIZE - localOffset
+				);
+				const segment = new Uint8Array(segmentLength);
+				const payload = await this.readChunk(current);
+				const payloadStart = Math.min(localOffset, payload.byteLength);
+				const payloadEnd = Math.min(
+					localOffset + segmentLength,
+					payload.byteLength
+				);
+
+				if (payloadEnd > payloadStart) {
+					segment.set(
+						payload.subarray(payloadStart, payloadEnd),
+						payloadStart - localOffset
+					);
+				}
+
+				result.push(segment);
+				remaining -= segmentLength;
+				localOffset = 0;
+				current = this.chunkManager.get_next_id(current);
+			}
+
+			const totalLength = result.reduce((sum, part) => sum + part.length, 0);
+			const combined = new Uint8Array(totalLength);
+
+			let cursor = 0;
+			for (const part of result) {
+				combined.set(part, cursor);
+				cursor += part.length;
+			}
+
+			try {
+				return decoder.decode(combined);
+			} catch {
+				throw MarkDbError.invalidArgument(
+					"Read range splits a UTF-8 character."
+				);
+			}
 		});
 	}
 
-	async insert(offset: number, value: string): Promise<void> {
-		await this.replace(offset, 0, value);
+	async write(offset: number, length: number): Promise<void> {
+
 	}
 
-	async delete(offset: number, length: number): Promise<void> {
-		await this.replace(offset, length, '');
+	async append(data: string): Promise<void> {
+
 	}
 
-	async size(): Promise<number> {
-		await this.load();
-		return this.index.totalSize;
+	async getOffset(): Promise<number> {
+
 	}
 
-	async revision(): Promise<number> {
-		await this.load();
-		return this.index.revision;
+	async flush(): Promise<void> {
+
 	}
 
-	private sliceAtBytes(value: string, start: number, end?: number): string {
-		if (!Number.isSafeInteger(start) || start < 0 || (end !== undefined && (!Number.isSafeInteger(end) || end < start))) throw new MarkDbError('Invalid logical stream range.');
-		let position = 0;
-		let result = '';
-		for (const character of value) {
-			const next = position + byteLength(character);
-			if (next > start && (end === undefined || position < end)) result += character;
-			position = next;
+	/**
+	 * Reads and validates a physical chunk file.
+	 *
+	 * Reads the file as raw bytes, extracts and validates its Markdown header,
+	 * and returns the payload without converting it into a string.
+	 *
+	 * The header is validated for:
+	 * - Correct file type.
+	 * - Supported MarkDB version.
+	 * - Valid recorded physical file size.
+	 * - Valid UTF-8 encoding.
+	 *
+	 * The payload is also checked for valid UTF-8, but returned as raw bytes
+	 * so FileStream can perform byte-oriented operations without unnecessary
+	 * encoding conversions.
+	 *
+	 * @param chunkId - ID of the physical chunk to read.
+	 * @returns The chunk payload as UTF-8 encoded bytes.
+	 *
+	 * @throws {MarkDbError} If the file cannot be read.
+	 * @throws {MarkDbError} If the chunk header or file data is corrupted.
+	 * @throws {MarkDbError} If the chunk uses an unsupported format version.
+	 */
+	private validateHeader(bytes: Uint8Array, chunkId: string): number {
+		const newlineIndex = bytes.indexOf(0x0A);
+		if (newlineIndex === -1) {
+			throw MarkDbError.corruptedData(
+				`Chunk "${chunkId}" has an invalid header.`
+			);
 		}
-		return result;
-	}
 
-	private async load(): Promise<void> {
-		if (this.loaded) return;
-		if (!(await this.adapter.exists(this.indexPath))) {
-			this.loaded = true;
-			return;
+		let headerText: string;
+		try {
+			headerText = decoder.decode(bytes.subarray(0, newlineIndex));
+		} catch {
+			throw MarkDbError.corruptedData(
+				`Chunk "${chunkId}" has an invalid UTF-8 header.`
+			);
 		}
-		this.index = this.parseIndex(unwrap('mkdb-index', await this.adapter.read(this.indexPath)));
-		this.loaded = true;
-	}
 
-	private parseIndex(value: string): StreamIndex {
-		const lines = value.split('\n');
-		if (lines.shift() !== INDEX_HEADER) throw new MarkDbError('Unsupported FileStream index version.');
-		let totalSize: number | undefined;
-		let revision = 0;
-		const chunks: Chunk[] = [];
-		for (const line of lines) {
-			if (!line) continue;
-			const [kind, ...values] = fields(line);
-			if (kind === 'TOTAL_SIZE' && values.length === 1) totalSize = Number(values[0]);
-			else if (kind === 'REVISION' && values.length === 1) revision = Number(values[0]);
-			else if (kind === 'CHUNK' && values.length === 4) chunks.push({ id: values[0]!, offset: Number(values[1]), size: Number(values[2]), path: values[3]! });
-			else throw new MarkDbError('Invalid FileStream index record.');
+		const header = parse_header(headerText);
+		if (header.name !== CHUNK_HEADER) {
+			throw MarkDbError.corruptedData(
+				`Invalid file type for chunk "${chunkId}".`
+			);
 		}
-		if (totalSize === undefined || !Number.isSafeInteger(totalSize) || totalSize < 0 || !Number.isSafeInteger(revision) || revision < 0) throw new MarkDbError('Invalid FileStream index metadata.');
-		let expected = 0;
-		const ids = new Set<string>();
-		for (const chunk of chunks) {
-			if (!chunk.id || ids.has(chunk.id) || !Number.isSafeInteger(chunk.size) || chunk.size <= 0 || chunk.offset !== expected || !chunk.path) throw new MarkDbError('Invalid FileStream chunk index.');
-			ids.add(chunk.id);
-			expected += chunk.size;
+
+		if (header.version !== MarkdbVersion) {
+			throw MarkDbError.unsupported(
+				`Unsupported chunk version: ${header.version}`
+			);
 		}
-		if (expected !== totalSize) throw new MarkDbError('FileStream index size does not match its chunks.');
-		return { totalSize, revision, chunks };
-	}
 
-	private async readChunk(chunk: Chunk): Promise<string> {
-		if (!(await this.adapter.exists(`${this.root}/${chunk.path}`))) throw new MarkDbError(`Missing FileStream chunk: ${chunk.path}`);
-		const payload = unwrap('mkdb', await this.adapter.read(`${this.root}/${chunk.path}`));
-		if (!payload.startsWith(CHUNK_HEADER)) throw new MarkDbError(`Invalid FileStream chunk: ${chunk.path}`);
-		const value = payload.slice(CHUNK_HEADER.length);
-		if (byteLength(value) !== chunk.size) throw new MarkDbError(`Unexpected FileStream chunk size: ${chunk.path}`);
-		return value;
-	}
-
-	private async publish(value: string): Promise<void> {
-		const capacity = MAX_FILE_SIZE - byteLength(wrap('mkdb', CHUNK_HEADER));
-		const payloads = splitAtUtf8Boundaries(value, capacity);
-		await this.ensureDirectory(this.root);
-		await this.ensureDirectory(this.chunksPath);
-		const reusable = new Map<string, Chunk>();
-		for (const chunk of this.index.chunks) reusable.set(await this.readChunk(chunk), chunk);
-		let nextId = Math.max(0, ...this.index.chunks.map((chunk) => Number(chunk.id) || 0));
-		let offset = 0;
-		const chunks: Chunk[] = [];
-		for (const payload of payloads) {
-			const existing = reusable.get(payload);
-			if (existing && !chunks.some((chunk) => chunk.id === existing.id)) {
-				chunks.push({ ...existing, offset });
-			} else {
-				const id = String(++nextId).padStart(6, '0');
-				const path = `chunks/${id}.md`;
-				await this.adapter.write(`${this.root}/${path}`, wrap('mkdb', `${CHUNK_HEADER}${payload}`));
-				chunks.push({ id, offset, size: byteLength(payload), path });
-			}
-			offset += byteLength(payload);
+		if (header.fileSize !== bytes.byteLength) {
+			throw MarkDbError.corruptedData(
+				`Incorrect file size recorded in chunk "${chunkId}".`
+			);
 		}
-		const next = { revision: this.index.revision + 1, totalSize: offset, chunks };
-		await this.adapter.write(this.indexPath, wrap('mkdb-index', this.serializeIndex(next)));
-		for (const chunk of this.index.chunks) {
-			if (!chunks.some((nextChunk) => nextChunk.id === chunk.id)) await this.adapter.remove(`${this.root}/${chunk.path}`);
+
+		if (bytes.byteLength - newlineIndex - 1 > CHUNK_SIZE) {
+			throw MarkDbError.corruptedData(
+				`Chunk "${chunkId}" exceeds the logical payload capacity.`
+			);
 		}
-		this.index = next;
+
+		return newlineIndex + 1;
 	}
 
-	private serializeIndex(index: StreamIndex): string {
-		return [INDEX_HEADER, `REVISION | ${index.revision}`, `TOTAL_SIZE | ${index.totalSize}`, ...index.chunks.map((chunk) => `CHUNK | ${escapeField(chunk.id)} | ${chunk.offset} | ${chunk.size} | ${escapeField(chunk.path)}`)].join('\n');
+	private async readChunk(chunkId: string): Promise<Uint8Array> {
+		const path = `${this.chunksPath}/${chunkId}.md`;
+
+		let buffer: ArrayBuffer;
+
+		try {
+			buffer = await this.adapter.readBinary(path);
+		} catch (error) {
+			throw MarkDbError.io(`Failed to read chunk "${chunkId}".`, error);
+		}
+
+		const bytes = new Uint8Array(buffer);
+		const payloadOffset = this.validateHeader(bytes, chunkId);
+		const payload = bytes.slice(payloadOffset);
+
+		try {
+			decoder.decode(payload);
+		} catch {
+			throw MarkDbError.corruptedData(
+				`Chunk "${chunkId}" contains invalid UTF-8.`
+			);
+		}
+
+		return payload;
 	}
 
-	private async ensureDirectory(path: string): Promise<void> {
-		if (!(await this.adapter.exists(path))) await this.adapter.mkdir(path);
+	/**
+	 * Retrieves all Markdown chunk IDs from the specified directory.
+	 *
+	 * Only files directly inside the specified directory are considered.
+	 * The `.md` extension is removed from each returned ID.
+	 *
+	 * @param folderPath - Path to the directory containing chunk files.
+	 * @returns A promise resolving to an array of chunk IDs.
+	 * @private
+	 */
+	private async getAllChunksIds(folderPath: string): Promise<string[]> {
+		const { files } = await this.adapter.list(folderPath);
+
+		return files
+			.filter(path => path.endsWith(".md"))
+			.map(path => path.slice(
+				path.lastIndexOf("/") + 1,
+				-3
+			));
 	}
 }
-
-
-
-// async read(offset: number, length: number): Promise<string> {
-
-//     if (!Number.isSafeInteger(offset) || offset < 0) {
-//         throw MarkDbError.invalidArgument(
-//             "Offset must be a non-negative safe integer."
-//         );
-//     }
-
-//     if (!Number.isSafeInteger(length) || length < 0) {
-//         throw MarkDbError.invalidArgument(
-//             "Length must be a non-negative safe integer."
-//         );
-//     }
-
-//     return this.mutex.runExclusive(async () => {
-
-//         if (length === 0) {
-//             return "";
-//         }
-
-//         const chunkIndex = Math.floor(offset / CHUNK_CAPACITY);
-//         let localOffset = offset % CHUNK_CAPACITY;
-
-//         let currentChunk = this.chunkManager.get_id_at(chunkIndex);
-
-//         // No chunk at this logical position means normal EOF.
-//         if (currentChunk === null) {
-//             return "";
-//         }
-
-//         let remaining = length;
-//         const result: string[] = [];
-
-//         while (remaining > 0 && currentChunk !== null) {
-
-//             const payload = await this.readChunk(currentChunk);
-
-//             let position = 0;
-//             let taken = 0;
-//             const part: string[] = [];
-
-//             // Iterate by Unicode code point.
-//             for (const character of payload) {
-
-//                 if (
-//                     position >= localOffset &&
-//                     taken < remaining
-//                 ) {
-//                     part.push(character);
-//                     taken++;
-//                 }
-
-//                 position++;
-//             }
-
-//             // Every chunk must occupy its complete logical slot.
-//             if (position !== CHUNK_CAPACITY) {
-//                 throw MarkDbError.corruptedData(
-//                     `Chunk ${currentChunk} has an invalid logical capacity.`
-//                 );
-//             }
-
-//             result.push(part.join(""));
-
-//             remaining -= taken;
-//             localOffset = 0;
-
-//             if (remaining > 0) {
-//                 currentChunk = this.chunkManager.get_next_id(currentChunk);
-//             }
-//         }
-
-//         return result.join("");
-//     });
-// }
