@@ -1,8 +1,15 @@
-import { FileHeader, HEADER_NAMES, createWALFilePath } from "./utils";
 import { normalizePath } from 'obsidian';
 import { MarkDbError } from './errors';
 import { MarkdbVersion } from "./index"
 import type { DataAdapter } from 'obsidian';
+
+import {
+    FileHeader,
+    HEADER_NAMES,
+    encodeText,
+    decodeText,
+    createWALFilePath
+} from "./utils";
 
 
 /**
@@ -114,46 +121,6 @@ function headerGenerator(header: WALHeader): string {
         header.commitId,
     ).serialize();
 }
-
-/**
- * Encodes special characters in text to make it safe for WAL storage.
- *
- * Escapes backslashes, field delimiters, and line breaks so that stored
- * records can be reliably separated and parsed without corrupting their
- * original content.
- *
- * @param data - Text to encode.
- * @returns Encoded text safe for WAL serialization.
- */
-function encodeText(data: string): string {
-    return data
-        .replace(/\\/g, '\\\\')
-        .replace(/\|/g, '\\p')
-        .replace(/\n/g, '\\n')
-        .replace(/\r/g, '\\r');
-}
-
-/**
- * Decodes text previously encoded by {@link encodeText}.
- *
- * Restores escaped backslashes, field delimiters, and line breaks to their
- * original characters.
- *
- * @param data - Encoded text to decode.
- * @returns The original decoded text.
- */
-function decodeText(data: string): string {
-    return data.replace(/\\([\\pnr])/g, (_match: string, char: string): string => {
-        switch (char) {
-            case '\\': return '\\';
-            case 'p': return '|';
-            case 'n': return '\n';
-            case 'r': return '\r';
-            default: return char;
-        }
-    });
-}
-
 
 /**
  * Provides the MarkDB implementation of a Write-Ahead Log (WAL) reader.

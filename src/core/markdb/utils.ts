@@ -4,12 +4,12 @@ import { normalizePath } from "obsidian";
 /**
  * Identifies the type of physical file represented by a MarkDB header.
  *
- * These names are stored in the header and are used to distinguish
- * chunk files from index files during parsing and validation.
+ * These names are stored in the header and distinguish chunk, index,
+ * and WAL files during parsing and validation.
  */
 export const HEADER_NAMES = {
     CHUNK: "CHUNK_HEADER",
-    INDEX: "INDEX_HEADER",
+    INDEX: "FILESTREAM-INDEX",
     WAL: "MARKDB-WAL",
 } as const;
 
@@ -35,7 +35,7 @@ export type HeaderName = typeof HEADER_NAMES[
  * The `fileSize` field represents the total physical file size in bytes,
  * including the header and its payload.
  *
- * WAL headers omit `fileSize`; the other physical file headers include it.
+ * Index and WAL headers omit `fileSize`; chunk headers include it.
  * Instances are immutable and must be created through {@link create}
  * or {@link parse}.
  */
@@ -46,7 +46,7 @@ export class FileHeader {
      *
      * @param name - Physical file type.
      * @param version - MarkDB format version.
-    * @param fileSize - Total physical file size in bytes, including the header, or undefined for WAL headers.
+        * @param fileSize - Total physical file size in bytes, including the header, or undefined for index and WAL headers.
      * @param commitID - Identifier of the WAL commit associated with this file.
      */
     private constructor(
@@ -62,11 +62,11 @@ export class FileHeader {
      *
      * @param name - Physical file type.
      * @param version - MarkDB format version.
-     * @param fileSize - Total physical file size in bytes, including the header.
+    * @param fileSize - Total physical file size in bytes for chunk headers.
      * @param commitID - Identifier of the associated WAL commit.
      * @returns A validated FileHeader instance.
-     * @throws {MarkDbError} INVALID_ARGUMENT if the version or commit ID
-     * is empty, or the file size is not a non-negative safe integer.
+    * @throws {MarkDbError} INVALID_ARGUMENT if required values are missing,
+    * or a supplied physical file size is not a non-negative safe integer.
      */
     static create(
         name: HeaderName,
@@ -78,8 +78,8 @@ export class FileHeader {
             !version ||
             !commitID ||
             (fileSize !== undefined && (!Number.isSafeInteger(fileSize) || fileSize < 0)) ||
-            (name !== HEADER_NAMES.WAL && fileSize === undefined) ||
-            (name === HEADER_NAMES.WAL && fileSize !== undefined)
+            (name === HEADER_NAMES.CHUNK && fileSize === undefined) ||
+            (name !== HEADER_NAMES.CHUNK && fileSize !== undefined)
         ) {
             throw MarkDbError.invalidArgument("Invalid file header values.");
         }
@@ -119,11 +119,10 @@ export class FileHeader {
             throw MarkDbError.corruptedData("Corrupted header: invalid file type.");
         }
 
-        if (name === HEADER_NAMES.WAL) {
+        if (name !== HEADER_NAMES.CHUNK) {
             if (fields.length !== 3) {
-                throw MarkDbError.corruptedData("Corrupted WAL header: invalid field count.");
+                throw MarkDbError.corruptedData("Corrupted header: invalid field count.");
             }
-
             return new FileHeader(name, version, undefined, thirdField);
         }
 
@@ -161,9 +160,9 @@ export class FileHeader {
             throw MarkDbError.unsupported(`Unsupported file version: ${this.version}`);
         }
 
-        if (this.name === HEADER_NAMES.WAL) {
+        if (this.name !== HEADER_NAMES.CHUNK) {
             if (physicalFileSize !== undefined) {
-                throw MarkDbError.invalidArgument("WAL headers do not contain a physical file size.");
+                throw MarkDbError.invalidArgument("This header does not contain a physical file size.");
             }
             return;
         }
@@ -254,4 +253,49 @@ export function createWALFilePath(directory: string, name: string): { directory:
         directory: normalizedDirectory,
         filePath,
     };
+}
+
+/**
+ * Escapes special characters in text to make it safe for delimiter-based
+ * serialization.
+ *
+ * The following characters are escaped:
+ * - `\` becomes `\\`
+ * - `|` becomes `\p`
+ * - Line feed (`\n`) becomes `\n`
+ * - Carriage return (`\r`) becomes `\r`
+ *
+ * Escaping backslashes first ensures that existing escape sequences
+ * are preserved correctly.
+ *
+ * @param data - Text to encode.
+ * @returns Encoded text with special characters escaped.
+ */
+export function encodeText(data: string): string {
+    return data
+        .replace(/\\/g, '\\\\')
+        .replace(/\|/g, '\\p')
+        .replace(/\n/g, '\\n')
+        .replace(/\r/g, '\\r');
+}
+
+/**
+ * Decodes text previously encoded using {@link encodeText}.
+ *
+ * Restores escaped backslashes, delimiters, and line breaks to their
+ * original characters.
+ *
+ * @param data - Encoded text to decode.
+ * @returns The original decoded text.
+ */
+export function decodeText(data: string): string {
+    return data.replace(/\\([\\pnr])/g, (_match: string, char: string): string => {
+        switch (char) {
+            case '\\': return '\\';
+            case 'p': return '|';
+            case 'n': return '\n';
+            case 'r': return '\r';
+            default: return char;
+        }
+    });
 }
