@@ -1,7 +1,8 @@
-import type { DataAdapter } from 'obsidian';
+import { FileHeader, HEADER_NAMES, createWALFilePath } from "./utils";
 import { normalizePath } from 'obsidian';
 import { MarkDbError } from './errors';
 import { MarkdbVersion } from "./index"
+import type { DataAdapter } from 'obsidian';
 
 
 /**
@@ -47,16 +48,14 @@ export interface WALRecord {
  *
  * The header stores information about the WAL file itself, allowing readers
  * to identify its format version, distinguish individual log instances,
- * and determine when the log was created.
+ * and identify the transaction associated with the log.
  *
  * @property version - WAL format version used to identify the structure and encoding of the log.
  * @property commitId - Unique identifier assigned to the WAL instance.
- * @property time - Unix timestamp in milliseconds indicating when the WAL was created.
  */
 export interface WALHeader {
     version: string;
     commitId: string;
-    time: number;
 }
 
 /**
@@ -100,17 +99,20 @@ export interface WAL {
 }
 
 /**
- * Generates the serialized WAL header line.
+ * Generates the serialized WAL header line through the shared FileHeader type.
  *
- * Formats the WAL metadata into a single line containing the format version,
- * commit ID, and creation timestamp, separated by the WAL field delimiter.
+ * Formats the WAL metadata into a single line containing the header name,
+ * format version, and commit ID.
  *
  * @param header - Metadata header of the WAL.
  * @returns The serialized WAL header, terminated with a newline character.
  */
 function headerGenerator(header: WALHeader): string {
-    const { version, commitId, time } = header;
-    return `MARKDB-WAL: ${version} | ${commitId} | ${time}\n`;
+    return FileHeader.create(
+        HEADER_NAMES.WAL,
+        header.version,
+        header.commitId,
+    ).serialize();
 }
 
 /**
@@ -141,7 +143,7 @@ function encodeText(data: string): string {
  * @returns The original decoded text.
  */
 function decodeText(data: string): string {
-    return data.replace(/\\([\\pnr])/g, (_, char) => {
+    return data.replace(/\\([\\pnr])/g, (_match: string, char: string): string => {
         switch (char) {
             case '\\': return '\\';
             case 'p': return '|';
@@ -150,40 +152,6 @@ function decodeText(data: string): string {
             default: return char;
         }
     });
-}
-
-/**
- * Validates and normalizes a WAL directory path and file name.
- *
- * Uses Obsidian's path utility to ensure a consistent path format and
- * constructs the full WAL file path.
- *
- * @param path - Directory where the WAL file will be stored.
- * @param name - Name of the WAL file, without the `.wal` extension.
- * @returns An object containing the normalized directory path and full WAL file path.
- * @throws {MarkDbError} If the directory path or file name is invalid.
- */
-function normalizedPath(path: string, name: string): { directory: string; filePath: string } {
-    if (!name || name.includes('/') || name.includes('\\')) {
-        throw MarkDbError.invalidArgument('Invalid WAL name.');
-    }
-
-    if (!path || !path.trim()) {
-        throw MarkDbError.invalidArgument('Invalid WAL path.');
-    }
-
-    const directory = normalizePath(path.trim());
-
-    if (
-        directory.startsWith('/') ||
-        directory === '..' ||
-        directory.startsWith('../')
-    ) {
-        throw MarkDbError.invalidArgument('Invalid WAL path.');
-    }
-
-    const filePath = normalizePath(`${directory}/${name}.wal`);
-    return { directory, filePath };
 }
 
 
@@ -281,9 +249,12 @@ export class MarkDbWALReader implements WALReader {
         }
 
         const lines = content.split('\n');
-        const expectedHeader = headerGenerator(this.header).slice(0, -1);
+        const currentHeader = this.parseHeader(lines[0] ?? '');
 
-        if (lines[0] !== expectedHeader) {
+        if (
+            currentHeader.version !== this.header.version ||
+            currentHeader.commitId !== this.header.commitId
+        ) {
             throw MarkDbError.corruptedData('Invalid WAL header.');
         }
 
@@ -352,8 +323,8 @@ export class MarkDbWALReader implements WALReader {
     /**
      * Returns the metadata header of the currently loaded WAL file.
      *
-     * Provides a copy of the header containing the WAL format version,
-     * commit ID, and creation timestamp. Returning a copy prevents
+    * Provides a copy of the header containing the WAL format version
+    * and commit ID. Returning a copy prevents
      * external modifications to the reader's internal metadata.
      *
      * @returns A copy of the loaded WAL header.
@@ -423,9 +394,8 @@ export class MarkDbWALReader implements WALReader {
     /**
      * Deserializes and validates the header of a WAL file.
      *
-     * Extracts the format version, commit ID, and creation timestamp
-     * from the serialized header line. Ensures the header follows the
-     * expected WAL format and uses the supported MarkDB version.
+    * Extracts the format version and commit ID from the serialized header
+    * line. The shared parser also accepts legacy timestamped WAL headers.
      *
      * @param line - First line of the WAL file containing its header.
      * @returns The validated WAL header metadata.
@@ -433,35 +403,15 @@ export class MarkDbWALReader implements WALReader {
      * unsupported version, or contains invalid metadata.
      */
     private parseHeader(line: string): WALHeader {
-        if (!line.startsWith('MARKDB-WAL: ')) {
+        let header: FileHeader;
+        try {
+            header = FileHeader.parse(line);
+        } catch {
             throw MarkDbError.corruptedData('Invalid WAL header.');
         }
 
-        const fields = line.slice('MARKDB-WAL: '.length).split(' | ');
-
-        if (fields.length !== 3) {
-            throw MarkDbError.corruptedData('Invalid WAL header.');
-        }
-
-        const [version, commitId, time] = fields;
-
-        if (
-            !version ||
-            !commitId ||
-            !time ||
-            version !== MarkdbVersion ||
-            !/^\d+$/.test(time)
-        ) {
-            throw MarkDbError.corruptedData('Invalid WAL header.');
-        }
-
-        const timestamp = Number(time);
-
-        if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
-            throw MarkDbError.corruptedData('Invalid WAL header.');
-        }
-
-        return { version, commitId, time: timestamp };
+        header.validate(HEADER_NAMES.WAL, MarkdbVersion);
+        return { version: header.version, commitId: header.commitID };
     }
 }
 
@@ -493,7 +443,7 @@ export class MarkDbWAL implements WAL {
     /**
      * Creates and opens a new WAL file at the specified directory.
      *
-     * Generates a unique commit ID and creation timestamp for the WAL header.
+    * Generates a unique commit ID for the WAL header.
      * The file is initialized with the current WAL format version before the
      * instance is marked as open.
      *
@@ -509,12 +459,10 @@ export class MarkDbWAL implements WAL {
 
         const filePath = await this.validatePath(path, name);
         const commitId = crypto.randomUUID();
-        const timestamp = Date.now();
 
         const header = headerGenerator({
             version: MarkdbVersion,
             commitId: commitId,
-            time: timestamp
         });
 
         try {
@@ -630,7 +578,7 @@ export class MarkDbWAL implements WAL {
      * already exists, or directory creation fails.
      */
     private async validatePath(path: string, name: string): Promise<string> {
-        const { directory, filePath } = normalizedPath(path, name);
+        const { directory, filePath } = createWALFilePath(path, name);
 
         if (await this.adapter.exists(filePath)) {
             throw MarkDbError.alreadyExists(`WAL already exists: ${filePath}`);

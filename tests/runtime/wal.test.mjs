@@ -133,7 +133,7 @@ void test('WAL create writes a valid v1 header and opens a usable instance', asy
     await wal.create('logs/wal', 'hobbies');
 
     const content = await adapter.read('logs/wal/hobbies.wal');
-    assert.match(content, /^MARKDB-WAL: v1 \| [^|]+ \| \d+\n$/);
+    assert.match(content, /^MARKDB-WAL \| v1 \| [^|\n]+\n$/);
 
     await assertMarkDbError(
         wal.create('logs/wal', 'other'),
@@ -222,7 +222,7 @@ void test('WAL append and reader round-trip all actions and escaped fields', asy
     const header = reader.getHeader();
     assert.equal(header.version, 'v1');
     assert.ok(header.commitId.length > 0);
-    assert.ok(Number.isSafeInteger(header.time) && header.time >= 0);
+    assert.equal('time' in header, false);
 
     header.commitId = 'modified';
     assert.notEqual(reader.getHeader().commitId, 'modified');
@@ -288,14 +288,14 @@ void test('WAL reader rejects invalid paths and missing, already-open, and unrea
     await assertMarkDbError(new MarkDbWALReader(adapter).load(''), 'INVALID_ARGUMENT', /invalid WAL filepath/i);
     await assertMarkDbError(new MarkDbWALReader(adapter).load('logs/missing.wal'), 'INVALID_ARGUMENT', /does not exist/i);
 
-    adapter.files.set('logs/readable.wal', 'MARKDB-WAL: v1 | commit | 1\n');
+    adapter.files.set('logs/readable.wal', 'MARKDB-WAL | v1 | commit\n');
     adapter.failRead = true;
     await assertMarkDbError(new MarkDbWALReader(adapter).load('logs/readable.wal'), 'IO_ERROR', /failed to load/i);
 });
 
 void test('WAL reader cannot load twice, read after close, or expose closed header', async () => {
     const adapter = new MemoryAdapter();
-    adapter.files.set('logs/reader.wal', 'MARKDB-WAL: v1 | commit-id | 100\n');
+    adapter.files.set('logs/reader.wal', 'MARKDB-WAL | v1 | commit-id\n');
     const reader = new MarkDbWALReader(adapter);
 
     await reader.load('logs/reader.wal');
@@ -309,11 +309,10 @@ void test('WAL reader cannot load twice, read after close, or expose closed head
 void test('WAL reader rejects unsupported, malformed, unsafe, and negative headers', async () => {
     const invalidHeaders = [
         'not-a-wal\n',
-        'MARKDB-WAL: v2 | commit | 1\n',
-        'MARKDB-WAL: v1 |  | 1\n',
-        'MARKDB-WAL: v1 | commit | -1\n',
-        'MARKDB-WAL: v1 | commit | 9007199254740992\n',
-        'MARKDB-WAL: v1 | commit\n',
+        'MARKDB-WAL: v1 | commit | 1\n',
+        'MARKDB-WAL | v1\n',
+        'MARKDB-WAL | v1 | \n',
+        'MARKDB-WAL | v1 | commit | 10\n',
     ];
 
     for (const content of invalidHeaders) {
@@ -325,14 +324,22 @@ void test('WAL reader rejects unsupported, malformed, unsafe, and negative heade
             /invalid WAL header/i,
         );
     }
+
+    const unsupportedAdapter = new MemoryAdapter();
+    unsupportedAdapter.files.set('logs/unsupported.wal', 'MARKDB-WAL | v2 | commit\n');
+    await assertMarkDbError(
+        new MarkDbWALReader(unsupportedAdapter).load('logs/unsupported.wal'),
+        'UNSUPPORTED_OPERATION',
+        /unsupported file version/i,
+    );
 });
 
 void test('WAL reader rejects malformed records, unsupported actions, unsafe timestamps, and header changes', async () => {
     const malformedContents = [
-        'MARKDB-WAL: v1 | commit | 100\nmissing-fields\n',
-        'MARKDB-WAL: v1 | commit | 100\n1 | database | REMOVE | path | data\n',
-        'MARKDB-WAL: v1 | commit | 100\n-1 | database | UPDATE | path | data\n',
-        'MARKDB-WAL: v1 | commit | 100\n9007199254740992 | database | UPDATE | path | data\n',
+        'MARKDB-WAL | v1 | commit\nmissing-fields\n',
+        'MARKDB-WAL | v1 | commit\n1 | database | REMOVE | path | data\n',
+        'MARKDB-WAL | v1 | commit\n-1 | database | UPDATE | path | data\n',
+        'MARKDB-WAL | v1 | commit\n9007199254740992 | database | UPDATE | path | data\n',
     ];
 
     for (const content of malformedContents) {
@@ -344,16 +351,16 @@ void test('WAL reader rejects malformed records, unsupported actions, unsafe tim
     }
 
     const changedAdapter = new MemoryAdapter();
-    changedAdapter.files.set('logs/changed.wal', 'MARKDB-WAL: v1 | commit | 100\n1 | database | UPDATE | path | data\n');
+    changedAdapter.files.set('logs/changed.wal', 'MARKDB-WAL | v1 | commit\n1 | database | UPDATE | path | data\n');
     const changedReader = new MarkDbWALReader(changedAdapter);
     await changedReader.load('logs/changed.wal');
-    changedAdapter.files.set('logs/changed.wal', 'MARKDB-WAL: v1 | other | 100\n1 | database | UPDATE | path | data\n');
+    changedAdapter.files.set('logs/changed.wal', 'MARKDB-WAL | v1 | other\n1 | database | UPDATE | path | data\n');
     await assertMarkDbError(changedReader.read(), 'CORRUPTED_DATA', /invalid WAL header/i);
 });
 
 void test('WAL reader read and discard report I/O failures and preserve open state', async () => {
     const adapter = new MemoryAdapter();
-    adapter.files.set('logs/io.wal', 'MARKDB-WAL: v1 | commit | 100\n');
+    adapter.files.set('logs/io.wal', 'MARKDB-WAL | v1 | commit\n');
     const reader = new MarkDbWALReader(adapter);
     await reader.load('logs/io.wal');
 
@@ -373,7 +380,7 @@ void test('WAL reader read and discard report I/O failures and preserve open sta
 void test('WAL reader discard falls back to local trash and rejects closed state', async () => {
     const adapter = new MemoryAdapter();
     adapter.systemTrashResult = false;
-    adapter.files.set('logs/discard.wal', 'MARKDB-WAL: v1 | commit | 100\n');
+    adapter.files.set('logs/discard.wal', 'MARKDB-WAL | v1 | commit\n');
     const reader = new MarkDbWALReader(adapter);
 
     await assertMarkDbError(reader.discard(), 'INVALID_STATE', /not open/i);
