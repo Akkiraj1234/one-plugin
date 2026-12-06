@@ -2,10 +2,10 @@
 
 # ADR 0005: MarkDB Write-Ahead Logging and Recovery Strategy
 
-> **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
-> **Status** : Accepted  
-> **Date** : 29 November 2026  
-> **Plugin Version** : 0.1.5  
+> **Author** : [Akhand Raj](https://github.com/Akkiraj1234)
+> **Status** : Accepted
+> **Date** : 29 November 2026
+> **Plugin Version** : 0.1.5
 > **Decision:** Introduce a per-database, append-only WAL to preserve pending mutations and recover incomplete database writes.
 
 ## Overview
@@ -17,19 +17,6 @@ This ADR defines WAL organization, record format, transaction handling, and reco
 For ADR conventions and the complete decision index, see the [ADR index](README.md).
 
 Database management is covered in [ADR 0003](./0003-markdb-architecture-and-persistence-strategy.md).
-
-## Table of Contents
-
-- [Context](#context)
-- [Decision](#decision)
-    - [ADR 0005.001: WAL Organization](#adr-0005001-wal-organization)
-    - [ADR 0005.002: WAL Format](#adr-0005002-wal-format)
-    - [ADR 0005.003: Write and Commit Process](#adr-0005003-write-and-commit-process)
-    - [ADR 0005.004: Startup Recovery](#adr-0005004-startup-recovery)
-    - [ADR 0005.005: Synchronization Policy](#adr-0005005-synchronization-policy)
-- [Alternatives Considered](#alternatives-considered)
-- [Consequences](#consequences)
-- [Related ADRs](#related-adrs)
 
 ## Context
 
@@ -47,19 +34,9 @@ MarkDB will maintain a separate WAL file for each database. WAL records must be 
 
 WAL files will be stored inside a `.wal` directory under the configured database root.
 
-```text
-OnePlugin/
-├── databases/
-│   ├── hobby-manager.md
-│   └── new-tab.md
-└── .wal/
-    ├── hobby-manager.wal
-    └── new-tab.wal
-```
-
 - Each database has its own WAL file.
 - The `.wal` directory remains hidden and local to the device.
-- The database root must not be a hidden directory.
+- The database root must not be hidden.
 - WAL files are managed internally by MarkDB.
 
 ### ADR 0005.002: WAL Format
@@ -83,46 +60,13 @@ Every WAL file begins with a version header:
 MARKDB-WAL: v1
 ```
 
-Example:
-
-```text
-1795942800000 | <transaction-id> | UPDATE | enabled=false
-1795942800100 | <transaction-id> | UPDATE | theme=dark
-1795942800200 | <transaction-id> | PREPARE |
-```
-
-Transaction IDs will use **UUIDv7**.
-
-UUIDv7 combines time-based ordering with random data. It can be generated independently on each device without a central service, with an extremely low probability of collision.
-
-All records belonging to one transaction must share the same ID.
-
-The data field remains plain text. Reserved characters and newlines must be escaped so records can be parsed reliably.
-
 ### ADR 0005.003: Write and Commit Process
 
 **V0.1**
 
-The WAL manager will:
+The WAL manager collects pending mutations, assigns transaction IDs, appends `PREPARE`, applies the transaction, updates commit metadata, and confirms the commit before WAL cleanup.
 
-1. Collect pending mutations.
-2. Group them into a transaction.
-3. Generate a UUIDv7 transaction ID.
-4. Append the transaction records to the WAL.
-5. Append a `PREPARE` record.
-6. Apply the transaction to the database.
-7. Update the database's `lastCommitId`.
-8. Confirm the database commit before cleaning up the WAL.
-
-The database metadata will maintain:
-
-```text
-lastCommitId
-```
-
-This identifies the last successfully committed transaction.
-
-WAL files will use Obsidian's `DataAdapter` for storage. New files receive a version header, and subsequent transaction records are written using `DataAdapter.append()` rather than rewriting the entire WAL.
+WAL files use Obsidian's `DataAdapter`, and subsequent transaction records are written with `DataAdapter.append()` rather than rewriting the existing log.
 
 Only one unresolved transaction per database may be processed at a time.
 
@@ -130,34 +74,18 @@ Only one unresolved transaction per database may be processed at a time.
 
 **V0.1**
 
-During startup, MarkDB will scan WAL files, validate their records, and compare their transaction IDs against the corresponding database's `lastCommitId`.
+During startup, MarkDB scans WAL files and compares transaction IDs with the corresponding database commit ID.
 
-Recovery follows two cases:
-
-**Transaction IDs match:**
-
-The database has already committed the transaction. The WAL can be removed.
-
-**Transaction IDs do not match:**
-
-The transaction has not been confirmed as committed. MarkDB must replay the prepared transaction, persist the changes, update `lastCommitId`, and then remove the WAL.
-
-Incomplete or corrupted transactions must be reported and preserved rather than silently discarded.
-
-Recovery must not make an affected database available until its pending transaction has been resolved.
+- Matching IDs mean that the database has already committed the transaction.
+- Non-matching IDs mean that the prepared transaction must be replayed.
+- Incomplete or corrupted transactions must be reported and preserved.
+- Recovery must complete before an affected database becomes available.
 
 ### ADR 0005.005: Synchronization Policy
 
 **V0.1**
 
-WAL files must remain local to each device and must not be synchronized.
-
-- Database files use Markdown (`.md`) so they work with normal Obsidian Sync settings.
-- WAL files use the hidden `.wal` directory to keep local recovery data separate.
-- The configured database root must not start with a dot.
-- No additional Sync settings should be required for database files.
-
-A local WAL does not provide cross-device transaction coordination or conflict resolution.
+WAL files remain local and must not be synchronized. Database files use Markdown so they work with normal Obsidian Sync settings.
 
 ## Alternatives Considered
 
@@ -168,23 +96,7 @@ A local WAL does not provide cross-device transaction coordination or conflict r
 
 ## Consequences
 
-### Positive
-
-- Pending transactions have a persistent recovery record.
-- Each database has an independent WAL.
-- Transaction IDs identify individual operations.
-- Startup recovery can detect and replay incomplete transactions.
-- WAL records can be appended without rewriting the entire log.
-- Recovery files remain separate from synchronized database content.
-
-### Trade-offs
-
-- Adds storage and implementation complexity.
-- Requires transaction ID and commit tracking.
-- Recovery must complete before databases become available.
-- Custom records require parsing and escaping.
-- WAL writes do not guarantee protection against every hardware or operating-system failure.
-- Cross-device synchronization conflicts remain a separate problem.
+WAL persistence adds storage complexity and requires commit tracking, but provides recovery records and separates local recovery state from synchronized database content.
 
 ## Related ADRs
 
@@ -201,3 +113,15 @@ A local WAL does not provide cross-device transaction coordination or conflict r
 **V0.1**
 
 Initial proposal for per-database WAL files, append-only transaction records, UUIDv7 identifiers, and startup recovery.
+
+> **V1.0**
+>
+> The WAL format is now generic rather than transaction-specific. It is an append-only operation log containing an operation timestamp, consumer type, action, target path, and associated data.
+>
+> WAL headers use `MARKDB-WAL | v1 | <commit-id>` and contain neither a physical file size nor a header creation timestamp. WAL records retain their own Unix timestamp in milliseconds.
+>
+> Supported actions are `CREATE`, `UPDATE`, and `DELETE`. Consumers interpret the `type` field and own recovery replay. The WAL implementation owns header and record parsing, appending, reader lifecycle, and cleanup.
+>
+> FileStream uses a per-stream WAL for chunk snapshots and replays chunk operations during initialization. IndexManager loads `index.md` only and does not scan or replay WAL records. Named index additions are recorded before memory mutation, while physical index snapshots are published by `saveIndex()` with the active WAL commit ID.
+>
+> Incomplete or corrupted WAL data must be reported and preserved. Invalid WAL files must not be silently discarded.

@@ -8,7 +8,14 @@ This document outlines the planned development and release milestones for One-Pl
 
 ## Future Improvements
 
-- [ ] implemenent the `getSettingDefinitions` for [duel support](<https://docs.obsidian.md/Plugins/User+interface/Settings#Legacy+imperative+display()+approach>)
+- [ ] Implement lifecycle-state guards for runtime startup and shutdown, including idempotent `stop()` calls that share concurrent cleanup.
+- [ ] Track MarkDB mutation generations so concurrent saves preserve newer mutations instead of marking them as saved.
+- [ ] Centralize UTF-8 byte-range validation in `FileStream` and remove duplicate range-slicing logic from `MarkDbDatabase`.
+- [ ] Add focused WAL recovery tests for committed, partially applied, incomplete, and corrupted transactions, preserving invalid WAL data for reporting.
+- [ ] Add FileStream publication failure tests for interrupted chunk writes, index publication, and obsolete-chunk cleanup; preserve the old index and chunks on failure.
+- [ ] Update shutdown documentation to distinguish guaranteed cleanup from best-effort settings and MarkDB persistence behavior.
+- [ ] Separate MarkDB database management, persistence, WAL, metadata, and storage operations into clearer responsibility boundaries.
+- [ ] Implement the `getSettingDefinitions` method for [dual support](<https://docs.obsidian.md/Plugins/User+interface/Settings#Legacy+imperative+display()+approach>)
 - [x] fix Css global build and shadow build according to the ADR-0001.
 - [x] Update the DirtyObject `onChange` definition for compatibility (`dffaf07`).
 - [x] Add nested property-path tracking to DirtyObject and update its documentation (`514f413`).
@@ -31,7 +38,6 @@ This document outlines the planned development and release milestones for One-Pl
 - [ ] Finish integrating MarkDB in `src/core/markdb/` into the plugin:
     - [x] Implement the central MarkDB manager and database lifecycle. (ADR 0003)
     - [x] Implement FileStream with ReadStream and WriteStream. (ADR 0004)
-    - [ ] Implement B+ Tree file and application index management. (ADR 0006)
     - [x] Implement WAL transactions and recovery. (ADR 0005)
     - [x] Create the default database on the first plugin startup.
     - [x] Define the database's initial structure, schemas, and data rules.

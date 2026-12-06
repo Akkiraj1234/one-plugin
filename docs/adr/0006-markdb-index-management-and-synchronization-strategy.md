@@ -79,6 +79,18 @@ When a chunk changes size, FileStream updates the affected leaf and its ancestor
 
 The B+ Tree will use the custom FileStream storage format defined in ADR 0004, not JSON.
 
+> **V1.0**
+>
+> The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
+>
+> `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.
+>
+> `addIndex()` appends a `filestream-index` `CREATE` record before mutating memory. Duplicate names and invalid positions are rejected. Append failure leaves the in-memory state unchanged. The physical index snapshot is written only by `saveIndex()` when dirty, using the active WAL commit ID in the size-less index header.
+>
+> `getIndexes()` provides a defensive copy of the complete primary map for FileStream and other internal consumers. Application-defined indexes remain outside the current implementation.
+>
+> The B+ Tree, application-index API, lazy application-index loading, and source revisions described in V0.1 remain planned work and are not currently active implementation claims.
+
 ### ADR 0006.003: Application Indexes
 
 **V0.1**
@@ -227,3 +239,15 @@ The exact stream API and chunk redistribution algorithms will be defined during 
 **V0.1**
 
 Initial proposal defining separate index layers, B+ Tree-based file indexing, application indexes, lazy loading, logical file editing, and coordinated index persistence.
+
+> **V1.0**
+>
+> The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
+>
+> `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.
+>
+> `addIndex()` appends a `filestream-index` `CREATE` record before mutating memory. Duplicate names and invalid positions are rejected. Append failure leaves the in-memory state unchanged. The physical index snapshot is written only by `saveIndex()` when dirty, using the active WAL commit ID in the size-less index header.
+>
+> `getIndexes()` provides a defensive copy of the complete primary map for FileStream and other internal consumers. Application-defined indexes remain outside the current implementation.
+>
+> The B+ Tree, application-index API, lazy application-index loading, and source revisions described in V0.1 remain planned work and are not currently active implementation claims.

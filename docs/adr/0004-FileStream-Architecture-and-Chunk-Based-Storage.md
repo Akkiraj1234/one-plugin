@@ -250,3 +250,17 @@ Detailed lookup algorithms and index optimizations belong in the developer docum
 **V0.1**
 
 Initial proposal defining Markdown storage, custom text formats, fixed-size chunks, logical indexing, ReadStream, WriteStream, and staged write finalization.
+
+> **V1.0**
+>
+> FileStream uses fixed logical chunk slots of 65,536 UTF-8 bytes. A physical payload does not change the logical boundaries of its slot.
+>
+> Chunk files use `CHUNK_HEADER | v1 | <physical-file-size> | <commit-id>` followed by the raw payload. The header's physical size includes the complete file and is validated against the actual bytes read. Payloads must not exceed the 65,536-byte logical capacity.
+>
+> Positions are either a global UTF-8 byte offset or a stable `ChunkIndex` containing a chunk ID and local offset. ChunkManager derives logical ordering from lexicographically sorted fractional IDs and keeps a linked list for traversal.
+>
+> Reads remain under the shared `AsyncMutex`. Missing payload bytes inside an existing logical slot are returned as zero-filled bytes. Reading stops at the end of the physical chunk sequence and rejects ranges that split UTF-8 characters or cannot be decoded as valid UTF-8.
+>
+> `write()`, `shiftWrite()`, and `append()` stage pending chunk payloads and deletions in memory. `flush()` writes WAL records before publishing chunks, obtains the active WAL commit ID for chunk headers, writes or removes physical chunk files, and then saves the physical index snapshot.
+>
+> Obsidian's individual file operations do not provide a multi-file transaction. Old index and chunk state remains the fallback until the new physical chunk state has been written; orphan detection and publication-failure cleanup remain incremental recovery work.
