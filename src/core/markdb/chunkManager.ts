@@ -181,4 +181,38 @@ export class ChunkManager {
 
         return current?.id ?? null;
     }
+
+    /**
+     * Retrieves the logical index of a chunk by its ID.
+     *
+     * Currently uses sequential traversal of the linked list, resulting
+     * in O(n) time complexity.
+     *
+     * @param id - ID of the chunk to locate.
+     * @returns The zero-based logical index of the chunk, or null if
+     *          the chunk does not exist.
+     *
+     * @remarks
+     * Future improvements may introduce an optimized indexing structure
+     * to achieve O(1) lookup time without requiring sequential traversal.
+     */
+    get_index_by_id(id: string): number | null {
+        if (!id || !this.positions.has(id)) {
+            return null;
+        }
+
+        let curr = this.head;
+        let index = 0;
+
+        while (curr) {
+            if (curr.id === id) {
+                return index;
+            }
+
+            curr = curr.next;
+            index += 1;
+        }
+
+        return null;
+    }
 }

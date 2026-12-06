@@ -251,3 +251,81 @@ export class FileStream {
 		if (!(await this.adapter.exists(path))) await this.adapter.mkdir(path);
 	}
 }
+
+
+
+// async read(offset: number, length: number): Promise<string> {
+
+//     if (!Number.isSafeInteger(offset) || offset < 0) {
+//         throw MarkDbError.invalidArgument(
+//             "Offset must be a non-negative safe integer."
+//         );
+//     }
+
+//     if (!Number.isSafeInteger(length) || length < 0) {
+//         throw MarkDbError.invalidArgument(
+//             "Length must be a non-negative safe integer."
+//         );
+//     }
+
+//     return this.mutex.runExclusive(async () => {
+
+//         if (length === 0) {
+//             return "";
+//         }
+
+//         const chunkIndex = Math.floor(offset / CHUNK_CAPACITY);
+//         let localOffset = offset % CHUNK_CAPACITY;
+
+//         let currentChunk = this.chunkManager.get_id_at(chunkIndex);
+
+//         // No chunk at this logical position means normal EOF.
+//         if (currentChunk === null) {
+//             return "";
+//         }
+
+//         let remaining = length;
+//         const result: string[] = [];
+
+//         while (remaining > 0 && currentChunk !== null) {
+
+//             const payload = await this.readChunk(currentChunk);
+
+//             let position = 0;
+//             let taken = 0;
+//             const part: string[] = [];
+
+//             // Iterate by Unicode code point.
+//             for (const character of payload) {
+
+//                 if (
+//                     position >= localOffset &&
+//                     taken < remaining
+//                 ) {
+//                     part.push(character);
+//                     taken++;
+//                 }
+
+//                 position++;
+//             }
+
+//             // Every chunk must occupy its complete logical slot.
+//             if (position !== CHUNK_CAPACITY) {
+//                 throw MarkDbError.corruptedData(
+//                     `Chunk ${currentChunk} has an invalid logical capacity.`
+//                 );
+//             }
+
+//             result.push(part.join(""));
+
+//             remaining -= taken;
+//             localOffset = 0;
+
+//             if (remaining > 0) {
+//                 currentChunk = this.chunkManager.get_next_id(currentChunk);
+//             }
+//         }
+
+//         return result.join("");
+//     });
+// }
