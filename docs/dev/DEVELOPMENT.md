@@ -1,3 +1,5 @@
+<!-- markdownlint-disable MD010 -->
+
 # Development Setup
 
 Use Node.js and npm for development, plus a separate Obsidian vault for testing. Do not use a personal vault.
@@ -29,6 +31,8 @@ npm run dev
 
 This rebuilds the plugin when source files change.
 
+When adding, removing, or editing an application `index.css` file, restart `npm run dev` so the global stylesheet is collected again. This limitation does not apply to `npm run build` or `npm run deploy-test`.
+
 When you want to test your changes in Obsidian, run:
 
 ```sh
@@ -50,9 +54,14 @@ The [script reference](SCRIPTS.md) explains every package command, supported arg
 ## Where to work
 
 - `src/core/` — app coordination, settings, shared types, and MarkDB.
-- `src/widgets/` — user-facing feature implementations and widget registration.
-- `tests/` — automated tests; MarkDB tests are in `tests/markdb/` and script tests in `tests/scripts/`.
+- `src/apps/` — user-facing feature implementations and their registrations.
+- `tests/` — automated tests; MarkDB and runtime tests are in `tests/runtime/`, and script tests are in `tests/scripts/`.
 - `docs/` — developer guides, user documentation, and architecture decision records.
-- Root `.mjs` files — build, deployment, changelog, version, and release tooling.
+- `scripts/` — deployment, changelog, version, and release tooling.
+- Root configuration files — build and lint configuration.
 
 Build output is generated under `build/`; do not edit or commit it manually. For contribution expectations, see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+## Styling
+
+Before adding application styles, read [ADR 0001: Application Styling and CSS Build Strategy](../adr/0001-application-styling-and-css-build.md). The build automatically combines `src/**/index.css` files into `styles.css`, while TypeScript imports `shadow.css` as text for Shadow DOM use.
