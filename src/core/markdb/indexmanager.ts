@@ -185,6 +185,7 @@ function formatIndex(indexes: ReadonlyMap<string, ChunkIndex>, commitID: string)
 export class IndexManager {
     private indexes = new Map<string, ChunkIndex>();
     private indexesByChunk = new Map<string, Set<string>>();
+    private mutex: AsyncMutex = new AsyncMutex();
     private readonly path: string;
     private dirty = false;
 
@@ -203,12 +204,7 @@ export class IndexManager {
      * @throws {MarkDbError} INVALID_ARGUMENT if the path is empty, absolute,
      * or contains parent-directory traversal segments.
      */
-    constructor(
-        indexPath: string,
-        private readonly adapter: DataAdapter,
-        private readonly mutex: AsyncMutex,
-        private readonly wal: WAL,
-    ) {
+    constructor(indexPath: string, private readonly adapter: DataAdapter, private readonly wal: WAL) {
         if (!indexPath || !indexPath.trim()) {
             throw MarkDbError.invalidArgument("Invalid index file path.");
         }

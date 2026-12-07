@@ -1,6 +1,7 @@
 import type { WAL } from "./wal";
 import type { ChunkIndex } from "./indexmanager";
 import type { DataAdapter } from "obsidian";
+
 import { FileHeader, HEADER_NAMES } from "./utils";
 import { MarkDbWAL, MarkDbWALReader } from "./wal";
 import { IndexManager } from "./indexmanager";
@@ -10,35 +11,268 @@ import { AsyncMutex } from "@/utils";
 import { MarkdbVersion } from ".";
 
 const CHUNK_SIZE = 65_536;
+const DEFAULT_READ_SIZE = CHUNK_SIZE;
 const BINARY_FALLBACK_PREFIX = "MARKDB-BINARY:";
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
 type StreamPosition = number | ChunkIndex;
 
-function encodeBytes(bytes: Uint8Array): string {
-	let binary = "";
-	for (let offset = 0; offset < bytes.byteLength; offset += 0x8000) {
-		binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-	}
-	return btoa(binary);
+/**
+ * Represents an incomplete UTF-8 sequence found at the end of a byte range.
+ *
+ * UTF-8 characters can occupy between one and four bytes. When a read ends
+ * before a multi-byte character is fully available, the remaining bytes
+ * cannot be decoded independently.
+ *
+ * FileStream preserves these bytes as a continuation so that they can be
+ * combined with bytes obtained from the next read.
+ *
+ * This structure contains both the incomplete bytes and the information
+ * required to complete the character during a subsequent read.
+ */
+export interface ReadContinuation {
+	length: number;
+	bytes: Uint8Array;
+	remove_length: number;
 }
-
-function decodeBytes(value: string): Uint8Array {
-	try {
-		const binary = atob(value);
-		return Uint8Array.from(binary, character => character.charCodeAt(0));
-	} catch {
-		throw MarkDbError.corruptedData("Invalid FileStream WAL payload.");
-	}
-}
-
 
 /**
- * Provides continuous byte-oriented access to MarkDB's chunk-backed storage.
+ * Represents the result of reading raw bytes from the logical FileStream.
  *
- * FileStream presents multiple physical chunk files as a single logical
- * address space. It coordinates storage operations and delegates
- * chunk ordering and index management to their respective managers.
+ * A read can end in the middle of a multi-byte UTF-8 character because
+ * logical read boundaries do not necessarily align with UTF-8 character
+ * boundaries.
+ *
+ * FileStream separates the complete portion of the read from any
+ * incomplete UTF-8 sequence at the end.
+ *
+ * The caller can decode `bytes` independently and preserve `continuation`
+ * for completion during the next read.
+ */
+export interface ReadBytesResult {
+	bytes: Uint8Array;
+	continuation: ReadContinuation | null;
+}
+
+/**
+ * Determines the expected UTF-8 sequence length from its leading byte.
+ *
+ * UTF-8 characters use between one and four bytes. The leading byte
+ * determines the expected sequence length.
+ *
+ * This function only identifies the expected length; it does not validate
+ * the remaining bytes of the sequence.
+ *
+ * @param b - Unsigned byte to inspect.
+ * @returns Expected sequence length (1–4), or 0 for an invalid leading byte.
+ */
+function utf8SequenceLength(b: number): number {
+	if (b <= 0x7f) return 1;
+	if ((b & 0xe0) === 0xc0 && b >= 0xc2) return 2;
+	if ((b & 0xf0) === 0xe0) return 3;
+	if ((b & 0xf8) === 0xf0 && b <= 0xf4) return 4;
+	return 0;
+}
+
+/**
+ * Checks whether a byte is a UTF-8 continuation byte.
+ *
+ * Continuation bytes follow the binary pattern 10xxxxxx and are used
+ * by multi-byte UTF-8 characters after their leading byte.
+ *
+ * This only checks the byte pattern, not whether the byte belongs
+ * to a valid sequence.
+ *
+ * @param byte - Unsigned byte to inspect.
+ * @returns True if the byte is a continuation byte, otherwise false.
+ */
+function isUtf8ContinuationByte(byte: number): boolean {
+	return (byte & 0xc0) === 0x80;
+}
+
+/**
+ * Validates the available bytes of a UTF-8 sequence.
+ *
+ * Checks continuation byte patterns and special UTF-8 restrictions
+ * that prevent overlong encodings, surrogate values, and code points
+ * outside the valid Unicode range.
+ *
+ * Incomplete sequences are allowed because the remaining bytes may
+ * be available in a subsequent read.
+ *
+ * @param bytes - Source byte array containing the sequence.
+ * @param start - Index of the sequence's leading byte.
+ * @param availableLength - Number of currently available bytes, including the leading byte.
+ * @throws MarkDbError.corruptedData if the available sequence prefix is invalid.
+ */
+function validateUtf8SequencePrefix(bytes: Uint8Array, start: number, availableLength: number): void {
+	const first = bytes[start];
+
+	for (let i = 1; i < availableLength; i++) {
+		const byte = bytes[start + i];
+
+		if (byte === undefined || (byte & 0xc0) !== 0x80) {
+			throw MarkDbError.corruptedData(
+				"Invalid UTF-8 continuation byte."
+			);
+		}
+
+		if (i !== 1) continue;
+
+		if (
+			(first === 0xe0 && byte < 0xa0) ||
+			(first === 0xed && byte > 0x9f) ||
+			(first === 0xf0 && byte < 0x90) ||
+			(first === 0xf4 && byte > 0x8f)
+		) {
+			throw MarkDbError.corruptedData(
+				"Invalid UTF-8 sequence."
+			);
+		}
+	}
+}
+
+/**
+ * Inspects and validates an entire UTF-8 byte range.
+ *
+ * Every complete character is validated. If the range ends in the middle
+ * of a multi-byte character, its available bytes are returned as a
+ * continuation so they can be completed during the next read.
+ *
+ * Incomplete sequences are only accepted at the end of the range.
+ * Invalid sequences anywhere in the range are treated as corrupted data.
+ *
+ * The input is expected to start at a valid UTF-8 character boundary.
+ *
+ * @param bytes - UTF-8 byte range to inspect.
+ * @returns Continuation information if the range ends with an incomplete
+ * character, otherwise null.
+ * @throws MarkDbError.corruptedData if invalid UTF-8 data is encountered.
+ */
+function inspectUtf8Range(bytes: Uint8Array): ReadContinuation | null {
+	const total = bytes.byteLength;
+	let offset = 0;
+
+	while (offset < total) {
+		const first = bytes[offset];
+
+		if (first === undefined) {
+			throw MarkDbError.corruptedData("Unexpected end of UTF-8 data.");
+		}
+
+		// Fast path for ASCII
+		if (first <= 0x7f) {
+			offset++;
+			continue;
+		}
+
+		const sequenceLength = utf8SequenceLength(first);
+
+		if (sequenceLength === 0) {
+			throw MarkDbError.corruptedData(
+				"Invalid UTF-8 leading byte."
+			);
+		}
+
+		const remaining = total - offset;
+
+		// Incomplete sequence at the end
+		if (remaining < sequenceLength) {
+			validateUtf8SequencePrefix(bytes, offset, remaining);
+
+			const partial = bytes.slice(offset);
+
+			return {
+				length: sequenceLength - remaining,
+				bytes: partial,
+				remove_length: remaining
+			};
+		}
+
+		// Validate complete sequence
+		validateUtf8SequencePrefix(bytes, offset, sequenceLength);
+
+		offset += sequenceLength;
+	}
+
+	return null;
+}
+
+/**
+ * Calculates the UTF-8 byte length required to represent the first
+ * requested number of Unicode code points.
+ *
+ * Since UTF-8 characters can occupy different numbers of bytes,
+ * this function converts a code point count into the corresponding
+ * byte length without splitting multi-byte characters.
+ *
+ * Each complete sequence is validated before advancing. If fewer
+ * complete code points are available than requested, the function
+ * returns the byte length of all available complete characters.
+ *
+ * This counts Unicode code points, not JavaScript UTF-16 code units
+ * or user-perceived grapheme clusters.
+ *
+ * @param bytes - UTF-8 encoded source data.
+ * @param count - Maximum number of Unicode code points to process.
+ * @returns Number of UTF-8 bytes consumed.
+ * @throws MarkDbError.corruptedData if invalid UTF-8 or an incomplete
+ * character is encountered before the requested count is reached.
+ */
+function getUtf8ByteLengthForCodePoints(bytes: Uint8Array, count: number): number {
+	const total = bytes.byteLength;
+	let offset = 0;
+
+	while (count > 0 && offset < total) {
+		const first = bytes[offset];
+
+		if (first === undefined) {
+			throw MarkDbError.corruptedData("Unexpected end of UTF-8 data.");
+		}
+
+		// ASCII fast path
+		if (first <= 0x7f) {
+			offset++;
+			count--;
+			continue;
+		}
+
+		const sequenceLength = utf8SequenceLength(first);
+
+		if (sequenceLength === 0) {
+			throw MarkDbError.corruptedData(
+				"Invalid UTF-8 leading byte."
+			);
+		}
+
+		if (sequenceLength > total - offset) {
+			throw MarkDbError.corruptedData(
+				"The stream ends inside a UTF-8 character."
+			);
+		}
+
+		validateUtf8SequencePrefix(bytes, offset, sequenceLength);
+
+		offset += sequenceLength;
+		count--;
+	}
+
+	return offset;
+}
+
+/**
+ * Provides continuous UTF-8 text access to MarkDB's chunk-backed storage.
+ *
+ * FileStream presents multiple physical Markdown chunk files as a single
+ * logical address space. Stored content is valid UTF-8 text and remains
+ * human-readable when physical files are opened directly in a text editor.
+ *
+ * MarkDB does not use binary or Base64 encoding for its stored text content.
+ * Its physical storage format is designed to keep user data directly
+ * accessible without requiring MarkDB or a special decoder to read it.
+ *
+ * FileStream coordinates storage operations and delegates chunk ordering
+ * and index management to their respective managers.
  *
  * ## Addressing
  *
@@ -52,11 +286,18 @@ function decodeBytes(value: string): Uint8Array {
  *
  * ## Encoding
  *
- * All positions and lengths are measured in UTF-8 bytes, not JavaScript
- * characters or UTF-16 code units.
+ * MarkDB uses UTF-8 as its only text encoding.
  *
- * FileStream handles encoding when writing strings and decoding when
- * reading byte ranges. Invalid UTF-8 sequences are rejected.
+ * - All positions and lengths are measured in UTF-8 bytes, not JavaScript
+ *   characters or UTF-16 code units.
+ * - Strings are encoded into UTF-8 bytes when calculating byte positions
+ *   and performing storage operations.
+ * - Persisted text is stored directly as UTF-8, keeping Markdown files
+ *   human-readable and independently accessible.
+ * - Invalid UTF-8 data is rejected rather than silently replaced or
+ *   interpreted using another encoding.
+ * - Byte ranges used for text decoding and mutation must respect UTF-8
+ *   character boundaries.
  *
  * ## Responsibilities
  *
@@ -65,7 +306,7 @@ function decodeBytes(value: string): Uint8Array {
  * - Providing continuous reads and writes across physical chunks.
  * - Resolving global offsets and chunk-relative positions.
  * - Performing physical chunk file I/O.
- * - Validating physical chunk headers and persisted payloads.
+ * - Validating physical chunk headers and persisted UTF-8 content.
  * - Coordinating chunk and index manager operations.
  * - Owning WAL access and coordinating recovery.
  * - Coordinating WAL and physical storage persistence.
@@ -90,10 +331,18 @@ function decodeBytes(value: string): Uint8Array {
  * FileStream coordinates these components without duplicating their
  * internal responsibilities.
  *
+ * ## Storage principles
+ *
+ * MarkDB treats human-readable storage as a core requirement.
+ * Physical Markdown files must expose their stored text directly,
+ * without requiring Base64 decoding, proprietary binary formats,
+ * or plugin-specific tooling to access user content.
+ *
  * @remarks
- * FileStream is intentionally a low-level storage abstraction. It provides
- * a continuous byte-oriented interface while keeping database semantics
- * separate from physical storage operations.
+ * FileStream is intentionally a low-level UTF-8 storage abstraction.
+ * It provides a continuous byte-addressed interface over human-readable
+ * text storage while keeping database semantics separate from physical
+ * storage operations.
  */
 export class FileStream {
 	private readonly indexPath: string;
@@ -130,143 +379,231 @@ export class FileStream {
 	 * with their identifiers, creates the WAL instance, and constructs
 	 * IndexManager for the physical index file.
 	 *
-	 * This method prepares the component dependencies. It does not itself
-	 * implement the complete WAL recovery process or load the recovered
-	 * index state.
+	 * Initialization is serialized through the shared AsyncMutex to prevent
+	 * concurrent initialization attempts and ensure component state remains
+	 * consistent.
 	 *
-	 * Recovery should be coordinated by FileStream:
+	 * Once the components are initialized, FileStream coordinates recovery:
 	 *
-	 * 1. Read the relevant WAL records.
-	 * 2. Resolve the latest valid persisted state.
-	 * 3. Provide the resolved index data to IndexManager.
+	 * 1. Recovers the latest valid persisted state from the WAL.
+	 * 2. Loads the physical index state through IndexManager.
+	 * 3. Marks the FileStream as initialized after all steps succeed.
 	 *
-	 * @returns A promise that resolves when component initialization completes.
+	 * Repeated calls are safe and return immediately once initialization
+	 * has completed.
 	 *
-	 * @throws {MarkDbError} If the storage directory cannot be accessed
-	 * or the required components cannot be initialized.
+	 * @returns A promise that resolves when component initialization
+	 * and recovery complete.
+	 *
+	 * @throws {MarkDbError} If the storage directory cannot be accessed,
+	 * recovery fails, or the required components cannot be initialized.
 	 */
 	async initialize(): Promise<void> {
+		// for fast boolean check
 		if (this.initialized) return;
-		if (!(await this.adapter.exists(this.root))) await this.adapter.mkdir(this.root);
-		if (!(await this.adapter.exists(this.chunksPath))) await this.adapter.mkdir(this.chunksPath);
-		const ids = await this.getAllChunksIds(this.chunksPath);
-		this.wal = new MarkDbWAL(this.adapter);
-		this.chunkManager = new ChunkManager(ids);
 
-		this.indexManager = new IndexManager(
-			this.indexPath,
-			this.adapter,
-			this.mutex,
-			this.wal
-		);
-		await this.recover();
-		await this.indexManager.loadIndex();
-		this.initialized = true;
+		await this.mutex.runExclusive(async () => {
+			if (this.initialized) return;
+
+			if (!(await this.adapter.exists(this.root))) {
+				await this.adapter.mkdir(this.root);
+			}
+			if (!(await this.adapter.exists(this.chunksPath))) {
+				await this.adapter.mkdir(this.chunksPath);
+			}
+
+			const ids = await this.getAllChunksIds(this.chunksPath);
+			this.wal = new MarkDbWAL(this.adapter);
+			this.chunkManager = new ChunkManager(ids);
+
+			this.indexManager = new IndexManager(
+				this.indexPath,
+				this.adapter,
+				this.wal
+			);
+
+			await this.recover();
+			await this.indexManager.loadIndex();
+			this.initialized = true;
+		});
 	}
 
 	/**
-	 * Reads a continuous range of UTF-8 bytes from the logical FileStream.
+	 * Reads raw bytes from the logical FileStream at the specified position.
 	 *
-	 * The starting position can be either a global logical byte offset
-	 * or a stable ChunkIndex containing a chunk ID and local offset.
+	 * Reads up to the requested number of bytes, defaulting to DEFAULT_READ_SIZE
+	 * when no length is provided. The read operates on the logical storage space
+	 * and may span multiple physical chunks.
 	 *
-	 * ## Reading behaviour
+	 * The operation stops at logical EOF and returns only the available bytes.
+	 * EOF is determined by the complete logical chunk layout, not by the
+	 * physical payload length of an individual chunk.
 	 *
-	 * - Reads continue across physical chunk boundaries.
-	 * - Each chunk occupies a fixed CHUNK_SIZE logical slot.
-	 * - Missing payload bytes inside an existing chunk slot are returned
-	 *   as zero-filled bytes.
-	 * - Reading stops when the requested length is satisfied or no
-	 *   subsequent chunk exists.
-	 * - If the requested range extends beyond the available chunks,
-	 *   only the available range is returned.
-	 * - FileStream does not interpret the returned content as database records.
+	 * This method performs no UTF-8 decoding or character-boundary alignment.
+	 * The returned byte range may end in the middle of a multi-byte UTF-8
+	 * character. Callers requiring valid UTF-8 text must handle incomplete
+	 * sequences separately.
 	 *
-	 * ## Encoding
+	 * @param position - Global logical byte offset or chunk-relative position
+	 *                   from which reading begins. Defaults to the start.
+	 * @param length - Maximum number of bytes to read. Defaults to
+	 *                 DEFAULT_READ_SIZE.
 	 *
-	 * Position and length values are measured in UTF-8 bytes.
-	 * The resulting byte sequence is decoded using a fatal UTF-8 decoder.
-	 * A range that splits a multi-byte UTF-8 character is rejected.
+	 * @returns A byte array containing the available bytes from the requested
+	 *          range. Returns an empty array if the position is at or beyond
+	 *          logical EOF, or if the requested length is zero.
 	 *
-	 * ## Concurrency
-	 *
-	 * Position resolution, chunk traversal, and physical reads are performed
-	 * while holding the FileStream mutex.
-	 *
-	 * @param position - Global logical byte offset or stable chunk-relative position.
-	 * @param length - Number of UTF-8 bytes to read.
-	 *
-	 * @returns The decoded UTF-8 content. May contain fewer bytes than requested
-	 * when the stream ends before the requested range is complete.
-	 *
-	 * @throws {MarkDbError} INVALID_ARGUMENT if the position or length is invalid.
-	 * @throws {MarkDbError} NOT_FOUND if the referenced chunk does not exist.
-	 * @throws {MarkDbError} IO if a physical chunk cannot be read.
-	 * @throws {MarkDbError} CORRUPTED_DATA if a physical chunk contains invalid data.
-	 * @throws {MarkDbError} INVALID_ARGUMENT if the requested byte range splits
-	 * a UTF-8 character.
+	 * @throws MarkDbError.invalidArgument if the length is negative, not a
+	 *         safe integer, or the requested range exceeds the safe integer limit.
 	 */
-	async read(position: StreamPosition = 0, length?: number): Promise<string> {
+	async read(position: StreamPosition = 0, length: number = DEFAULT_READ_SIZE): Promise<Uint8Array> {
 		await this.initialize();
-		if (length === undefined) {
-			const start = typeof position === "number" ? position : this.resolvePosition(position);
-			length = (await this.getOffset()) - start;
-		}
+
 		if (!Number.isSafeInteger(length) || length < 0) {
 			throw MarkDbError.invalidArgument(
 				"Length must be a non-negative safe integer."
 			);
 		}
 
-		if (typeof position === "number") {
-			if (!Number.isSafeInteger(position) || position < 0) {
-				throw MarkDbError.invalidArgument("Invalid stream offset.");
-			}
-		} else if (
-			!position ||
-			typeof position.chunkId !== "string" ||
-			position.chunkId.length === 0 ||
-			!Number.isSafeInteger(position.offset) ||
-			position.offset < 0 ||
-			position.offset >= CHUNK_SIZE
-		) {
-			throw MarkDbError.invalidArgument("Invalid chunk index.");
-		}
-
 		return this.mutex.runExclusive(async () => {
-			if (!this.chunkManager) {
-				throw MarkDbError.invalidArgument("FileStream is not initialized.");
-			}
+			const offset = this.resolvePosition(position);
+			const eof = await this.getOffsetLocked();
 
-			let offset: number;
-			if (typeof position === "number") {
-				offset = position;
-			} else {
-				const chunkIndex = this.chunkManager.get_index_by_id(position.chunkId);
-				if (chunkIndex === null) {
-					throw MarkDbError.notFound(`Chunk "${position.chunkId}" not found.`);
-				}
+			const requestedLength =
+				length ?? Math.max(0, eof - offset);
 
-				offset = (chunkIndex * CHUNK_SIZE) + position.offset;
-			}
-
-			if (!Number.isSafeInteger(offset + length)) {
-				throw MarkDbError.invalidArgument("Read range exceeds safe integer limit.");
-			}
-
-			if (length === 0) return "";
-
-			const combined = await this.readBytes(offset, length);
-
-			try {
-				return decoder.decode(combined);
-			} catch {
+			if (!Number.isSafeInteger(offset + requestedLength)) {
 				throw MarkDbError.invalidArgument(
-					"Read range splits a UTF-8 character."
+					"Read range exceeds safe integer limit."
 				);
 			}
+
+			if (requestedLength === 0 || offset >= eof) {
+				return new Uint8Array(0);
+			}
+
+			return this.readRawBytesLocked(
+				offset,
+				Math.min(requestedLength, eof - offset)
+			);
 		});
 	}
+
+	/**
+	 * Reads a byte-counted range and reports an incomplete trailing UTF-8 character.
+	 *
+	 * The requested length is measured in bytes.
+	 *
+	 * The returned bytes contain the exact requested range, or the available
+	 * bytes before EOF. An incomplete trailing character is described by
+	 * continuation metadata.
+	 *
+	 * The starting position must be a UTF-8 character boundary.
+	 */
+	async readBytes(
+		position: StreamPosition = 0,
+		length?: number
+	): Promise<ReadBytesResult> {
+		const bytes = await this.read(position, length);
+
+		if (
+			bytes.byteLength > 0 &&
+			isUtf8ContinuationByte(bytes[0])
+		) {
+			throw MarkDbError.invalidArgument(
+				"Read position is not a UTF-8 character boundary."
+			);
+		}
+
+		return {
+			bytes,
+			continuation: inspectUtf8Range(bytes)
+		};
+	}
+
+	/**
+	 * Reads a number of Unicode code points and returns them as a string.
+	 *
+	 * Unlike readBytes(), characterCount is not a byte count.
+	 * Each Unicode code point counts as one character, regardless of
+	 * how many UTF-8 bytes it occupies.
+	 *
+	 * For example, an emoji counts as one code point and may occupy four bytes.
+	 *
+	 * The starting position must be a UTF-8 character boundary.
+	 */
+	async readString(
+		position: StreamPosition = 0,
+		characterCount?: number
+	): Promise<string> {
+		if (
+			characterCount !== undefined &&
+			(!Number.isSafeInteger(characterCount) || characterCount < 0)
+		) {
+			throw MarkDbError.invalidArgument(
+				"Character count must be a non-negative safe integer."
+			);
+		}
+
+		if (characterCount === 0) {
+			await this.read(position, 0);
+			return "";
+		}
+
+		const byteLimit =
+			characterCount === undefined ||
+				characterCount > Math.floor(Number.MAX_SAFE_INTEGER / 4)
+				? undefined
+				: characterCount * 4;
+
+		const bytes = await this.read(position, byteLimit);
+
+		if (
+			bytes.byteLength > 0 &&
+			isUtf8ContinuationByte(bytes[0])
+		) {
+			throw MarkDbError.invalidArgument(
+				"Read position is not a UTF-8 character boundary."
+			);
+		}
+
+		const byteLength =
+			characterCount === undefined
+				? bytes.byteLength
+				: getUtf8ByteLengthForCodePoints(
+					bytes,
+					characterCount
+				);
+
+		try {
+			return decoder.decode(bytes.subarray(0, byteLength));
+		} catch {
+			throw MarkDbError.corruptedData(
+				"The requested range contains invalid or incomplete UTF-8 data."
+			);
+		}
+	}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 	/**
 	 * Writes UTF-8 data at the specified global logical byte offset.
@@ -550,25 +887,66 @@ export class FileStream {
 		return (index * CHUNK_SIZE) + (await this.getChunkPayload(id)).byteLength;
 	}
 
-	private async readBytes(offset: number, length: number): Promise<Uint8Array> {
+	/**
+	 * Reads raw bytes across physical chunks.
+	 *
+	 * The caller must already hold the FileStream mutex.
+	 *
+	 * Missing payload bytes inside existing logical chunk slots are
+	 * represented by zero-filled bytes.
+	 */
+	private async readRawBytesLocked(offset: number, length: number): Promise<Uint8Array> {
 		const result: Uint8Array[] = [];
-		let current = this.chunkManager.get_id_at(Math.floor(offset / CHUNK_SIZE));
+
+		let current = this.chunkManager.get_id_at(
+			Math.floor(offset / CHUNK_SIZE)
+		);
+
 		let localOffset = offset % CHUNK_SIZE;
 		let remaining = length;
+
 		while (current !== null && remaining > 0) {
-			const segmentLength = Math.min(remaining, CHUNK_SIZE - localOffset);
+			const segmentLength = Math.min(
+				remaining,
+				CHUNK_SIZE - localOffset
+			);
+
 			const segment = new Uint8Array(segmentLength);
 			const payload = await this.getChunkPayload(current);
-			const end = Math.min(payload.byteLength, localOffset + segmentLength);
-			if (end > localOffset) segment.set(payload.subarray(localOffset, end));
+
+			const end = Math.min(
+				payload.byteLength,
+				localOffset + segmentLength
+			);
+
+			if (end > localOffset) {
+				segment.set(
+					payload.subarray(localOffset, end)
+				);
+			}
+
 			result.push(segment);
+
 			remaining -= segmentLength;
 			localOffset = 0;
+
 			current = this.chunkManager.get_next_id(current);
 		}
-		const combined = new Uint8Array(result.reduce((size, part) => size + part.byteLength, 0));
+
+		const totalLength = result.reduce(
+			(size, part) => size + part.byteLength,
+			0
+		);
+
+		const combined = new Uint8Array(totalLength);
+
 		let cursor = 0;
-		for (const part of result) { combined.set(part, cursor); cursor += part.byteLength; }
+
+		for (const part of result) {
+			combined.set(part, cursor);
+			cursor += part.byteLength;
+		}
+
 		return combined;
 	}
 
