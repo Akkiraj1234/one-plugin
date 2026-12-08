@@ -13,6 +13,7 @@ import { lru } from "tiny-lru";
 
 const CHUNK_SIZE = 65_536;
 const DEFAULT_READ_SIZE = CHUNK_SIZE;
+const DEFAULT_READ_CHARACTERS = DEFAULT_READ_SIZE;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
 type StreamPosition = number | ChunkIndex;
@@ -484,6 +485,9 @@ export class FileStream {
 	 * The returned bytes may contain an incomplete trailing UTF-8 sequence.
 	 */
 	async readBytes(position: StreamPosition = 0, length: number = DEFAULT_READ_SIZE): Promise<ReadBytesResult> {
+		if (!Number.isSafeInteger(length) || length < 0) {
+			throw MarkDbError.invalidArgument("Invalid byte read length.");
+		}
 		await this.initialize();
 
 		return this.mutex.runExclusive(async () => {
@@ -498,10 +502,12 @@ export class FileStream {
 				actualLength
 			);
 
-			// The starting position must be a UTF-8 character boundary.
+			// A continuation byte at a non-zero position identifies an invalid
+			// interior character boundary. At offset zero it is corrupted UTF-8,
+			// so range validation must classify it instead.
 			const firstByte = bytes[0];
 
-			if (firstByte !== undefined && isUtf8ContinuationByte(firstByte)) {
+			if (offset > 0 && firstByte !== undefined && isUtf8ContinuationByte(firstByte)) {
 				throw MarkDbError.invalidArgument(
 					"Read position is not a UTF-8 character boundary."
 				);
@@ -532,7 +538,7 @@ export class FileStream {
 	 *
 	 * When characterCount is omitted, reads up to DEFAULT_READ_SIZE bytes.
 	 * When specified, reads additional batches until the requested number
-	 * of code points is available or logical EOF is reached.
+	 * of code points are available or logical EOF is reached.
 	 *
 	 * The starting position must be a valid UTF-8 character boundary.
 	 *
@@ -551,8 +557,12 @@ export class FileStream {
 	 * @remarks
 	 * The operation is serialized through the FileStream mutex.
 	 */
-	async readString(position: StreamPosition = 0, characterCount: number = DEFAULT_READ_SIZE): Promise<string> {
+	async readString(position: StreamPosition = 0, characterCount: number = DEFAULT_READ_CHARACTERS): Promise<string> {
+		if (!Number.isSafeInteger(characterCount) || characterCount < 0) {
+			throw MarkDbError.invalidArgument("Invalid character read count.");
+		}
 		if (characterCount === 0) return "";
+
 		await this.initialize();
 
 		return this.mutex.runExclusive(async () => {
@@ -675,7 +685,7 @@ export class FileStream {
 		const logicalEOF = this.getLogicalEOFLocked();
 
 		if (offset > logicalEOF || length > logicalEOF - offset) {
-			throw MarkDbError.invalidState(
+			throw MarkDbError.invalidArgument(
 				"Read range exceeds the logical end of the stream."
 			);
 		}
@@ -780,11 +790,30 @@ export class FileStream {
 	 */
 	private async readChunk(chunkId: string): Promise<Uint8Array> {
 		const path = `${this.chunksPath}/${chunkId}.md`;
+
+		try {
+			if (!(await this.adapter.exists(path))) {
+				throw MarkDbError.corruptedData(`Missing chunk: ${chunkId}`);
+			}
+		} catch (error) {
+			if (error instanceof MarkDbError) throw error;
+			throw MarkDbError.io(`Failed to check chunk "${chunkId}".`, error);
+		}
+
 		let bytes: Uint8Array;
 
 		try {
 			bytes = new Uint8Array(await this.adapter.readBinary(path));
 		} catch (error) {
+			try {
+				// rejecting when file delted without code being known
+				// curption error becuse file deleted somewhere else
+				if (!(await this.adapter.exists(path))) {
+					throw MarkDbError.corruptedData(`Missing chunk: ${chunkId}`);
+				}
+			} catch (checkError) {
+				if (checkError instanceof MarkDbError) throw checkError;
+			}
 			throw MarkDbError.io(`Failed to read chunk "${chunkId}".`, error);
 		}
 
@@ -809,8 +838,8 @@ export class FileStream {
 	 * Returns the byte position immediately after the header newline.
 	 * The returned offset can be used to extract the physical payload.
 	 *
-	 * The stream validates UTF-8 only after the requested logical range has
-	 * been assembled, because a character may span physical chunk files.
+	 * The stream validates UTF-8 only after the requested logical range has been
+	 * assembled, because a character may span physical chunk files.
 	 *
 	 * @param bytes - Complete physical chunk file contents.
 	 * @param chunkId - Chunk identifier used to provide contextual error messages.
@@ -890,8 +919,8 @@ export class FileStream {
 
 			const chunkIndex = this.chunkManager.get_index_by_id(position.chunkId);
 			if (chunkIndex === null) {
-				throw MarkDbError.notFound(
-					`Chunk "${position.chunkId}" not found.`
+				throw MarkDbError.invalidArgument(
+					`Unknown chunk ID: ${position.chunkId}`
 				);
 			}
 
@@ -905,7 +934,7 @@ export class FileStream {
 		}
 
 		if (absoluteOffset > this.getLogicalEOFLocked()) {
-			throw MarkDbError.invalidState(
+			throw MarkDbError.invalidArgument(
 				"Position is outside the allocated logical range."
 			);
 		}

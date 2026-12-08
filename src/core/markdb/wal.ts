@@ -173,7 +173,7 @@ export class MarkDbWALReader implements WALReader {
 
         try {
             if (!(await this.adapter.exists(filePath))) {
-                throw MarkDbError.invalidArgument(`WAL file does not exist: ${filePath}`);
+                throw MarkDbError.notFound(`WAL file does not exist: ${filePath}`);
             }
 
             const content = await this.adapter.read(filePath);

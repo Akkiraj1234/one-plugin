@@ -30,7 +30,7 @@ export class MarkDbDatabase {
 		private readonly stream: FileStream,
 		private readonly save: (database: MarkDbDatabase) => Promise<void>,
 		private readonly scheduleSave: () => void,
-	) {}
+	) { }
 
 	async read(start?: number, length?: number): Promise<string> {
 		if (this.pending === undefined) return this.stream.read(start, length);
@@ -152,7 +152,11 @@ export class MarkDb {
 		const adapter = this.requireAdapter();
 		if (this.databases.has(name) || await adapter.exists(this.metadataPath(name))) throw MarkDbError.alreadyExists(`Database already exists: ${name}`);
 		await this.ensureDirectory(this.databasePath(name));
-		await adapter.write(this.metadataPath(name), 'MARKDB-METADATA | v1\nTYPE | text\n');
+		try {
+			await adapter.write(this.metadataPath(name), 'MARKDB-METADATA | v1\nTYPE | text\n');
+		} catch (error) {
+			throw MarkDbError.io(`Failed to create database metadata: ${name}`, error);
+		}
 		return this.open(name);
 	}
 

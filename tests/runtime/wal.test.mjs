@@ -286,7 +286,7 @@ void test('WAL reader rejects invalid paths and missing, already-open, and unrea
     await assertMarkDbError(new MarkDbWALReader(adapter).load('/logs/a.wal'), 'INVALID_ARGUMENT', /invalid WAL filepath/i);
     await assertMarkDbError(new MarkDbWALReader(adapter).load('../a.wal'), 'INVALID_ARGUMENT', /invalid WAL filepath/i);
     await assertMarkDbError(new MarkDbWALReader(adapter).load(''), 'INVALID_ARGUMENT', /invalid WAL filepath/i);
-    await assertMarkDbError(new MarkDbWALReader(adapter).load('logs/missing.wal'), 'INVALID_ARGUMENT', /does not exist/i);
+    await assertMarkDbError(new MarkDbWALReader(adapter).load('logs/missing.wal'), 'NOT_FOUND', /does not exist/i);
 
     adapter.files.set('logs/readable.wal', 'MARKDB-WAL | v1 | commit\n');
     adapter.failRead = true;

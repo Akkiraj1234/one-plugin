@@ -153,3 +153,137 @@ FileStream is not:
 - A place for callers to manipulate physical chunk files or internal index state directly.
 
 Its purpose is to provide a reliable logical storage interface over the physical chunk-based storage system.
+
+---
+
+Searched for regex `appendAfter|append_before|append\(|get_next_id|get_id_at|get_index_by_id|get_node|length` (`**/src/core/markdb/**`), 149 results
+
+Searched for text `ChunkManager` (`**/{src,tests}/**`), 22 results
+
+Read , lines 1 to 240
+
+Read , lines 1 to 100
+
+Read , lines 220 to 248
+
+## Current implementation assessment
+
+`ChunkManager` currently combines:
+
+- A singly linked list for ordered traversal.
+- `positions: Map<string, ChunkNode | null>` for chunk lookup.
+- Lexicographic fractional IDs for persistent ordering.
+
+Its strengths:
+
+- ID lookup to predecessor is $O(1)$ expected.
+- Neighbor insertion is $O(1)$ once the node is found.
+- `appendAfter()` and `append_before()` are efficient for neighboring nodes.
+
+Its weaknesses:
+
+- `append()` traverses the entire list: $O(n)$.
+- `get_id_at(index)` traverses the list: $O(n)$.
+- `get_index_by_id(id)` traverses the list: $O(n)$.
+- `positions` stores a predecessor rather than the node itself, making the representation unnecessarily indirect.
+- It uses a singly linked list, despite needing both predecessor and successor operations.
+
+## What operations need to be fast?
+
+For MarkDB reads and writes, the important operations are:
+
+| Operation                   |    Current complexity | Desired complexity |
+| --------------------------- | --------------------: | -----------------: |
+| Find chunk by ID            | $O(1)$ to predecessor |             $O(1)$ |
+| Find chunk by logical index |                $O(n)$ |             $O(1)$ |
+| Find successor/predecessor  |                $O(1)$ |             $O(1)$ |
+| Append chunk                |                $O(n)$ |   $O(1)$ amortized |
+| Insert after/before chunk   |                $O(1)$ |             $O(1)$ |
+| Logical rank/index of chunk |                $O(n)$ |             $O(1)$ |
+
+The `id -> node` lookup is easy. The difficult operations are dynamic `index -> chunk` and `chunk -> index` updates after arbitrary insertion or deletion.
+
+## Can every operation be $O(1)$?
+
+Not with an ordered sequence and arbitrary middle insertion while preserving exact logical indices.
+
+An insertion in the middle changes the index of every following chunk. A plain array can update these indices in $O(n)$, and a linked list cannot answer rank or position lookup directly.
+
+So “$O(1)$ for every operation” is usually impossible under worst-case or exact $O(1)$ requirements.
+
+| Data structure                 |           Lookup by ID | Lookup by index | Middle insert |           Append |
+| ------------------------------ | ---------------------: | --------------: | ------------: | ---------------: |
+| Singly linked list             | $O(1)$ predecessor map |          $O(n)$ |        $O(1)$ |           $O(n)$ |
+| Array + ID map                 |                 $O(1)$ |          $O(1)$ |        $O(n)$ | $O(1)$ amortized |
+| Doubly linked list + ID map    |                 $O(1)$ |          $O(n)$ |        $O(1)$ | $O(1)$ with tail |
+| Order-statistic implicit treap |   $O(\log n)$ expected |     $O(\log n)$ |   $O(\log n)$ |      $O(\log n)$ |
+| B+ tree                        |          $O(\log_B n)$ |   $O(\log_B n)$ | $O(\log_B n)$ |   $O(1)$ typical |
+| Skip list                      |   $O(\log n)$ expected |     $O(\log n)$ |   $O(\log n)$ |      $O(\log n)$ |
+
+## Best immediate solution
+
+For the current scope, use:
+
+- **`ChunkNode[]` ordered array** for index lookup.
+- **`Map<string, ChunkNode>`** for ID lookup.
+- **A doubly linked list** for neighbor traversal.
+- **A tail pointer** for append operations.
+- **Keep the fractional ID** for persistent ordering.
+
+A doubly linked node is more appropriate:
+
+```ts
+interface ChunkNode {
+	id: string;
+	prev: ChunkNode | null;
+	next: ChunkNode | null;
+}
+```
+
+This should replace the predecessor-only map in `ChunkManager`:
+
+- `Map` lookup: $O(1)$ expected.
+- Neighbor insertion: $O(1)$.
+- `get_next_id()`: $O(1)$.
+- `append()`: $O(1)$ with a tail pointer.
+- `get_id_at(index)`: $O(1)$ using an array.
+- `get_index_by_id(id)`: $O(1)$ using a rank map or node index, but indexes require maintenance after middle inserts.
+
+This is the best practical solution if chunks are mostly appended or removed from the tail.
+
+## For frequent arbitrary insertions
+
+Use an **implicit randomized treap**, optionally called an order-statistic rope.
+
+It gives:
+
+- $O(\log n)$ expected lookup by ID, index, or rank.
+- $O(\log n)$ expected insertion before or after a node.
+- $O(\log n)$ sequential rank updates.
+- No need to scan or shift every later chunk.
+
+A treap stores a subtree size in every node. The best practical design is:
+
+- Map chunk ID to treap node for $O(1)$ expected entry lookup.
+- Split/merge by subtree size for index operations.
+- Store `prev` and `next` pointers only for convenience.
+
+This is a better general solution than an implicit linked list if arbitrary text insertion will frequently create chunks near the beginning or middle.
+
+## Recommended solution for OnePlugin
+
+Use a two-stage approach:
+
+1. **Now:** implement `Map<string, ChunkNode> + doubly linked list + tail pointer`.
+2. **If middle insertions become expensive:** replace the positional layer with an implicit treap or order-statistic B+ tree.
+
+Do not add a custom balanced tree before it is needed. MarkDB’s chunk counts should remain small, and an array plus map provides the closest practical result to $O(1)$ for the expected append-heavy workload.
+
+The relevant implementation location is `chunkmanager.ts`, especially:
+
+- `private positions`
+- `append()`
+- `appendAfter()`
+- `append_before()`
+- `get_id_at()`
+- `get_index_by_id()`

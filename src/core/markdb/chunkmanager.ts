@@ -1,4 +1,5 @@
 import { generateKeyBetween } from "fractional-indexing";
+import { MarkDbError } from "./errors";
 
 /**
  * Represents a chunk in the linked list.
@@ -48,7 +49,7 @@ export class ChunkManager {
 
         for (const id of sorted_ids) {
             if (this.positions.has(id)) {
-                throw new Error(`Duplicate chunk ID: ${id}`);
+                throw MarkDbError.corruptedData(`Duplicate chunk ID: ${id}`);
             }
 
             const node: ChunkNode = { id, next: null };
@@ -83,14 +84,14 @@ export class ChunkManager {
      */
     private get_node(id: string): ChunkNode {
         if (!this.positions.has(id)) {
-            throw new Error(`Chunk not found: ${id}`);
+            throw MarkDbError.notFound(`Chunk not found: ${id}`);
         }
 
         const previous = this.positions.get(id);
         const node = previous ? previous.next : this.head;
 
         if (!node) {
-            throw new Error(`Invalid chunk structure: ${id}`);
+            throw MarkDbError.corruptedData(`Invalid chunk structure: ${id}`);
         }
 
         return node;
