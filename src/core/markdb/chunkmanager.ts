@@ -61,6 +61,15 @@ export class ChunkManager {
     }
 
     /**
+    * Gets the total number of chunks currently managed by this manager.
+    * @returns The total number of chunks in the linked list.
+    * @complexity O(1)
+    */
+    get length(): number {
+        return this.positions.size;
+    }
+
+    /**
      * Retrieves the node associated with a chunk ID.
      *
      * The positions map stores the predecessor rather than the node itself.
