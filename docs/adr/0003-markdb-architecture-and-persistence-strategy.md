@@ -6,6 +6,8 @@
 > **Status** : Accepted  
 > **Date** : 29 November 2026  
 > **Decision:** Introduce a centralized MarkDB manager to manage database instances, track mutations, coordinate persistence, and provide applications with a controlled database API.
+>
+> **Outdated**
 
 ## Overview
 

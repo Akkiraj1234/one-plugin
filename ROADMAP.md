@@ -8,9 +8,6 @@ This document outlines the planned development and release milestones for One-Pl
 
 ## Future Improvements
 
-- [ ] Optimize ChunkManager operations: maintain a tail reference for constant-time append operations, evaluate efficient positional lookup, and document the time complexity of every public method. Consider an indexed tree structure if positional access becomes a bottleneck.
-- [ ] Introduce a persistent ordered chunk manifest as the source of truth for logical chunk sequences. Validate manifest integrity and verify that every referenced physical chunk exists during initialization. Report missing or inconsistent chunks as corrupted data instead of silently reconstructing the sequence from physical files.
-- [ ] Strengthen chunk publication and WAL recovery: ensure chunk data is safely written before publishing updated chunk metadata, handle interrupted writes and index publication, and verify that startup recovery preserves the last valid committed chunk sequence.
 - [ ] Audit and improve runtime tests: verify that every test reflects the current implementation, identify missing edge cases, and add or update tests where needed. Document why each test exists using clear docstrings, including relevant documentation or ADR references where applicable.
 - [ ] Audit and improve script tests: verify that every test reflects the current script behavior, identify missing edge cases, and add or update tests where needed. Document the purpose of each test using clear docstrings, including relevant documentation references where applicable.
 
