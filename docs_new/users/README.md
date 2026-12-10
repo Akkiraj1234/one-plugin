@@ -10,4 +10,4 @@ Guides for installation, configuration, and using its features will be added as 
 
 In the meantime, you can check out the [main README](../../README.md) to learn more about OnePlugin.
 
-For development and contribution instructions, see the [Developer Documentation](../dev/README.md).
+For application development topics, see the [Developer Guides](../developers/guides/README.md).
