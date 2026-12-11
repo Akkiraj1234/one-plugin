@@ -15,7 +15,9 @@
 		"allowSyntheticDefaultImports": true,
 		"lib": ["ES2021", "DOM"],
 		"paths": {
-			"@/*": ["./src/*"]
+			"@/*": ["./src/*"],
+			"@modules": ["./src/modules/index.ts"],
+			"@modules/*": ["./src/modules/*"]
 		}
 	},
 	"include": ["src/**/*.ts"]
