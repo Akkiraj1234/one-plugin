@@ -47,9 +47,9 @@ OnePlugin brings hobby management, activity planning, and useful widgets into [O
 
 ## 📖 Get Started
 
-Start with the [User Guide](docs/user/README.md) to learn about using the plugin.
+Start with the [User Guide](docs/users/README.md) to learn about using the plugin.
 
-Interested in development? Start with the [Developer Documentation](docs/dev/README.md) or [Getting Started Guide](docs/dev/GettingStarted.md). See the [Architecture Overview](ARCHITECTURE.md) to understand the codebase and the [Contributing Guidelines](CONTRIBUTING.md) before proposing changes.
+Interested in development? Start with the [Developer Documentation](docs/README.md) or [Development Setup](docs/contributors/setup.md). See the [Architecture Overview](docs/architecture/README.md) to understand the codebase and the [Contributing Guidelines](CONTRIBUTING.md) before proposing changes.
 
 ## 🛠️ Development
 
@@ -64,7 +64,7 @@ npm install
 npm run deploy-test
 ```
 
-Set the test vault path in your local `workflow.json` first. For detailed instructions, see the [Getting Started Guide](docs/dev/GettingStarted.md) and [Development Guide](docs/dev/DEVELOPMENT.md).
+Set the test vault path in your local `workflow.json` first. For detailed instructions, see the [Development Setup](docs/contributors/setup.md) and [Contributor Workflow](docs/contributors/workflow.md).
 
 ## 🤝 Contributing
 

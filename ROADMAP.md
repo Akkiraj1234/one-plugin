@@ -19,7 +19,7 @@ This document outlines the planned development and release milestones for One-Pl
 - [ ] Update shutdown documentation to distinguish guaranteed cleanup from best-effort settings and MarkDB persistence behavior.
 - [ ] Separate MarkDB database management, persistence, WAL, metadata, and storage operations into clearer responsibility boundaries.
 - [ ] Implement the `getSettingDefinitions` method for [dual support](<https://docs.obsidian.md/Plugins/User+interface/Settings#Legacy+imperative+display()+approach>)
-- [x] fix Css global build and shadow build according to the ADR-0001.
+- [x] fix Css global build and shadow build according to ADR 0002.
 - [x] Update the DirtyObject `onChange` definition for compatibility (`dffaf07`).
 - [x] Add nested property-path tracking to DirtyObject and update its documentation (`514f413`).
 
@@ -36,17 +36,17 @@ This document outlines the planned development and release milestones for One-Pl
 - [x] Handle an app failing while it starts: report the problem, clean up that app, and continue loading the other apps.
 - [x] Handle shutdown failures: continue destroying the other apps when one app fails to destroy.
 - [x] Add runtime tests for independent app loading, shutdown, settings access, and startup or shutdown failures.
-- [x] Check that the runtime matches the [Plugin Runtime Architecture](docs/dev/Architecture/PLUGIN.md) guide.
+- [x] Check that the runtime matches the [Plugin Runtime Architecture](docs/architecture/runtime.md) guide.
 - [x] Finish the main settings screen and plugin-wide settings.
 - [ ] Finish integrating MarkDB in `src/core/markdb/` into the plugin:
-    - [x] Implement the central MarkDB manager and database lifecycle. (ADR 0003)
-    - [x] Implement FileStream with ReadStream and WriteStream. (ADR 0004)
-    - [x] Implement WAL transactions and recovery. (ADR 0005)
+    - [x] Implement the central MarkDB manager and database lifecycle. (ADR 0004)
+    - [x] Implement FileStream with ReadStream and WriteStream. (ADR 0005)
+    - [x] Implement WAL transactions and recovery. (ADR 0006)
     - [x] Create the default database on the first plugin startup.
     - [x] Define the database's initial structure, schemas, and data rules.
     - [x] Implement data creation, reading, updating, and deletion.
     - [x] Validate data and provide clear errors.
-    - [x] Persist changes and recover data after Obsidian restarts. (ADR 0005)
+    - [x] Persist changes and recover data after Obsidian restarts. (ADR 0006)
     - [x] Add tests for MarkDB and its integration with the plugin.
 - [x] Update the developer guides for MarkDB, runtime, settings, and development.
 - [x] Add tests for changed behavior and ensure existing tests pass.
@@ -93,4 +93,4 @@ This document outlines the planned development and release milestones for One-Pl
 
 _This roadmap is subject to change as development progresses. Features and release milestones may be adjusted based on technical requirements and user feedback._
 
-For instructions on organizing roadmap tasks and transferring completed items to the changelog, see the [Roadmap Guide](docs/dev/ROADMAP.md). The [Package Scripts](docs/dev/SCRIPTS.md) guide documents the `node scripts/update-changlog.mjs` helper and its effects.
+For instructions on organizing roadmap tasks and transferring completed items to the changelog, see the [Roadmap Guide](docs/contributors/roadmap.md). The [Package Scripts](docs/contributors/scripts.md) guide documents the `node scripts/update-changlog.mjs` helper and its effects.

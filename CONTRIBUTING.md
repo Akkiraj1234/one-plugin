@@ -22,10 +22,10 @@ If you use an AI coding agent, make sure it follows the repository requirements 
 
 Before making changes, I recommend reading these documents:
 
-1. [Architecture Overview](./ARCHITECTURE.md) — Understand how OnePlugin is designed and how its main parts work together.
-2. [Development Setup](./docs/dev/DEVELOPMENT.md) — Set up your development environment.
+1. [Architecture Overview](./docs/architecture/README.md) — Understand how OnePlugin is designed and how its main parts work together.
+2. [Development Setup](./docs/contributors/setup.md) — Set up your development environment.
 3. [Architecture Decision Records (ADRs)](./docs/adr/README.md) — Check the decisions related to the area you want to work on.
-4. [Developer Documentation](./docs/dev/README.md) — Find setup, scripts, roadmap, and architecture guides.
+4. [Developer Documentation](./docs/README.md) — Find setup, scripts, API references, and architecture guides.
 
 **Please follow these guidelines before contributing:**
 
@@ -37,7 +37,7 @@ Before making changes, I recommend reading these documents:
 
 ## Getting Started
 
-> For detailed instructions and commands, please read the [Getting Started Guide](./docs/dev/GettingStarted.md#1-set-up-your-development-environment).
+> For detailed instructions and commands, please read the [development setup guide](./docs/contributors/setup.md).
 
 The basic contribution workflow is:
 
@@ -62,7 +62,7 @@ When working on OnePlugin, please follow these guidelines:
 - Keep plugin code compatible with the browser environment.
 - **Do not use Node.js modules or Node.js APIs inside the plugin runtime.** This applies even if ESLint does not report an issue. Node.js modules should only be used in development and build tools.
 - Follow existing coding patterns and reuse available dependencies.
-- Follow [ADR 0001: Application Styling and CSS Build Strategy](./docs/adr/0001-application-styling-and-css-build.md) when adding or changing application CSS.
+- Follow [ADR 0002: Application Styling and CSS Build Strategy](./docs/adr/0002-application-styling-and-css-build.md) when adding or changing application CSS.
 - Keep command IDs and saved settings keys stable after release.
 - Document API or data format changes and explain their impact on existing users.
 - Add or update tests under `tests/`. Follow existing test conventions and use temporary directories for filesystem tests.
@@ -85,7 +85,7 @@ npm run deploy-test
 >
 > - Never use your personal Obsidian vault for testing.
 > - Never commit `workflow.json`.
-> - Check the [Package Script Reference](./docs/dev/SCRIPTS.md) to understand the available commands and what they do.
+> - Check the [Package Script Reference](./docs/contributors/scripts.md) to understand the available commands and what they do.
 
 ## Code and Documentation Style
 
@@ -97,7 +97,7 @@ npm run deploy-test
 
 ## Pull Requests
 
-> For detailed instructions and commands, please read the [Getting Started Guide](./docs/dev/GettingStarted.md#2-create-and-submit-a-pull-request).
+> For detailed instructions and commands, please read the [contribution workflow](./docs/contributors/workflow.md).
 
 Once your changes are ready, you can open a pull request.
 
@@ -126,7 +126,7 @@ Pull requests may need changes before they can be merged. Maintainers may leave 
 
 Please do not run release or version commands during normal development.
 
-The release command can modify files, create commits and tags, and push changes. Check the warning in the [Package Script Reference](./docs/dev/SCRIPTS.md) before using it.
+The release command can modify files, create commits and tags, and push changes. Check the warning in the [Package Script Reference](./docs/contributors/scripts.md) before using it.
 
 ## License
 

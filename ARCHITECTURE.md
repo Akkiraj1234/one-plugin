@@ -12,10 +12,10 @@ OnePlugin provides a shared runtime for smaller applications inside Obsidian. Ap
 
 OnePlugin has four main architectural areas:
 
-1. **[Plugin-level architecture](./docs/dev/Architecture/PLUGIN.md)** — How applications are registered, initialized, started, and stopped.
-2. **[Application-level architecture](./docs/dev/Architecture/APPLICATION.md)** — How individual applications are created and managed inside OnePlugin.
-3. **[MarkDB architecture](./docs/dev/Architecture/MARKDB.md)** — How data is stored, managed, and accessed by applications.
-4. **[Widget-level architecture (planned)](./docs/dev/Architecture/WIDGETS.md)** — How widgets will allow different applications to communicate and share functionality.
+1. **[Plugin-level architecture](./docs/architecture/runtime.md)** — How applications are registered, initialized, started, and stopped.
+2. **[Application-level architecture](./docs/architecture/applications.md)** — How individual applications are created and managed inside OnePlugin.
+3. **[MarkDB architecture](./docs/architecture/markdb.md)** — How data is stored, managed, and accessed by applications.
+4. **[Widget status](./docs/architecture/widgets.md)** — The current placeholder status of widget definitions and communication.
 
 ## Basic Architecture
 

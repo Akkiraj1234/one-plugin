@@ -8,11 +8,11 @@ The goal is to make correct, maintainable changes with the least unnecessary cod
 
 Before making a change, read the relevant parts of:
 
-- [Developer documentation index](docs/dev/README.md) to locate the right guide.
+- [Developer documentation index](docs/README.md) to locate the right guide.
 - [Contributing guide](CONTRIBUTING.md) for project contribution expectations.
-- [Architecture overview](ARCHITECTURE.md) and the relevant guide under [docs/dev/Architecture](docs/dev/Architecture/).
-- [Development guide](docs/dev/DEVELOPMENT.md) when setup, deployment, or Obsidian UI testing is involved.
-- [Package script reference](docs/dev/SCRIPTS.md) before running project commands.
+- [Architecture overview](ARCHITECTURE.md) and the relevant guide under [docs/architecture](docs/architecture/).
+- [Development setup and workflow](docs/contributors/README.md) when setup, deployment, or Obsidian UI testing is involved.
+- [Package script reference](docs/contributors/scripts.md) before running project commands.
 - Relevant [architecture decision records](docs/adr/README.md) before changing an area with recorded design decisions.
 
 Then inspect the owning implementation, its callers, related types, and nearby tests. Follow the behavior far enough to understand where data enters, how it changes, and where its effects are observed. Do not rely on filenames or documentation alone.
@@ -106,7 +106,7 @@ Use the current project structure:
 - `src/apps/` — application implementations and their metadata.
 - `tests/markdb/` — MarkDB tests.
 - `tests/scripts/` — development-tooling tests.
-- `docs/dev/`, `docs/user/`, and `docs/adr/` — developer guides, user documentation, and architecture decision records.
+- `docs/`, `docs/users/`, and `docs/adr/` — developer guides, user documentation, and architecture decision records.
 - `esbuild.config.mjs` — build configuration; generated output is written under `build/<package-name>/`.
 - `scripts/` — deployment, changelog, version, and release tooling.
 
@@ -114,7 +114,7 @@ Do not create or assume a `src/widgets/` feature directory. Widget communication
 
 The registry currently registers Hobby Manager. Do not assume that an application is active merely because its source or metadata exists; follow the actual registration path.
 
-For detailed ownership and runtime behavior, consult [ARCHITECTURE.md](ARCHITECTURE.md) and the relevant guide under [docs/dev/Architecture](docs/dev/Architecture/).
+For detailed ownership and runtime behavior, consult [ARCHITECTURE.md](ARCHITECTURE.md) and the relevant guide under [docs/architecture](docs/architecture/).
 
 ## Coding Style and Implementation Rules
 
@@ -183,8 +183,8 @@ These rules describe how to approach implementation. They do not require copying
 
 - Keep documentation factual and aligned with the current implementation.
 - Clearly label planned or reserved functionality as planned; do not describe it as available.
-- Use [docs/README.md](docs/README.md) and [docs/dev/README.md](docs/dev/README.md) to navigate the documentation set.
-- Put development setup and command instructions in `docs/dev/`, user-facing feature guidance in `docs/user/`, and significant architectural decisions in `docs/adr/`.
+- Use [docs/README.md](docs/README.md) to navigate the documentation set.
+- Put development setup and command instructions in `docs/contributors/`, user-facing feature guidance in `docs/users/`, and significant architectural decisions in `docs/adr/`.
 - Link to the owning source file when implementation detail needs a source of truth. Explain the design briefly instead of duplicating large code descriptions.
 - Update indexes and nearby cross-references when adding, moving, or renaming a guide.
 - Verify relative Markdown links, referenced file paths, and command names after documentation edits.
@@ -202,7 +202,7 @@ Use the package scripts rather than recreating their commands. Run commands from
 - `npm run dev` — run the esbuild watch process; this is long-running.
 - `npm run deploy-test` — build and copy the plugin to the configured test vault. It may prompt to create `workflow.json`.
 
-Start with the focused test for the changed area. Run lint, the full test suite, and the production build when appropriate to the scope. Use `npm run deploy-test` only when UI or Obsidian integration testing is needed and after confirming that the configured destination is a dedicated test vault. Read [docs/dev/SCRIPTS.md](docs/dev/SCRIPTS.md) for command effects and release-related behavior.
+Start with the focused test for the changed area. Run lint, the full test suite, and the production build when appropriate to the scope. Use `npm run deploy-test` only when UI or Obsidian integration testing is needed and after confirming that the configured destination is a dedicated test vault. Read [docs/contributors/scripts.md](docs/contributors/scripts.md) for command effects and release-related behavior.
 
 For filesystem tests, follow existing test patterns and use temporary directories. Do not add tests that depend on a developer's personal vault or machine-specific paths.
 
