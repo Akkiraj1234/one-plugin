@@ -82,6 +82,19 @@ applicationRegistry.register(focusTimer);
 
 The registry rejects duplicate IDs. Adding a folder or definition alone does not activate an application; automatic discovery is not implemented.
 
+## Registry Methods
+
+`ApplicationRegistry` is the contributor-facing registration API in [`src/core/registry.ts`](../../../src/core/registry.ts). The plugin's registry is assembled in [`src/registry.ts`](../../../src/registry.ts).
+
+| Method                 | Result                                                     |
+| ---------------------- | ---------------------------------------------------------- |
+| `register(definition)` | Adds a definition; throws if its ID is already registered. |
+| `get(id)`              | Returns the definition or `undefined`.                     |
+| `getAll()`             | Returns all registered definitions in registration order.  |
+| `has(id)`              | Reports whether an ID is registered.                       |
+
+These methods configure which applications the runtime will load. They are not available through `ApplicationContext` and are not runtime methods for one application to manage another.
+
 ## Boundaries
 
 - Keep application-specific behavior in its own folder; shared functionality belongs in `src/core/`.

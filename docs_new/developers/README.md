@@ -7,6 +7,7 @@ Guidance for building applications and understanding OnePlugin's shared services
 - [Application Development](./guides/application-development.md): Define, implement, and explicitly register an application.
 - [Application Lifecycle](./guides/application-lifecycle.md): Startup, failure handling, cleanup, and ordering constraints.
 - [Application Context](./guides/application-context.md): The host objects, settings, and MarkDB APIs provided to applications.
+- [MarkDB API](./guides/markdb.md): Database operations available to applications and their persistence behavior.
 - [All Developer Guides](./guides/README.md): Settings, `DirtyObject`, and application development guides.
 
 ## Architecture and Decisions

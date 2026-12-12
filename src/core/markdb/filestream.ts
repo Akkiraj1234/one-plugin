@@ -2,7 +2,6 @@ import type { WAL } from "./wal";
 import type { ChunkIndex } from "./indexmanager";
 import type { DataAdapter } from "obsidian";
 
-import { FileHeader, HEADER_NAMES } from "./utils";
 import { MarkDbWAL, MarkDbWALReader } from "./wal";
 import { IndexManager } from "./indexmanager";
 import { ChunkManager } from "./chunkmanager";
@@ -11,12 +10,23 @@ import { AsyncMutex } from "@/utils";
 import { MarkdbVersion } from ".";
 import { lru } from "tiny-lru";
 
+import {
+	getUtf8ByteLengthForCodePoints,
+	validateUtf8SequencePrefix,
+	IncompleteUtf8Sequence,
+	isUtf8ContinuationByte,
+	inspectUtf8Range,
+	HEADER_NAMES,
+	FileHeader,
+
+} from "./utils";
+
 const CHUNK_SIZE = 65_536;
 const DEFAULT_READ_SIZE = CHUNK_SIZE;
 const DEFAULT_READ_CHARACTERS = DEFAULT_READ_SIZE;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
-type StreamPosition = number | ChunkIndex;
+export type StreamPosition = number | ChunkIndex;
 
 
 /**
@@ -35,30 +45,12 @@ type StreamPosition = number | ChunkIndex;
  * @property remove_length - Number of trailing bytes in the original
  * read that belong to the incomplete sequence.
  */
-interface ReadContinuation {
+export interface ReadContinuation {
 	length: number;
 	bytes: Uint8Array;
 	remove_length: number;
 }
 
-/**
- * Describes an incomplete UTF-8 sequence detected at the end of a byte range.
- *
- * Contains the available prefix and the number of bytes still required
- * to complete the UTF-8 character.
- *
- * This information is used to fetch and validate the missing bytes
- * from the logical stream.
- *
- * @property missingLength - Number of bytes required to complete the sequence.
- * @property prefix - Available bytes belonging to the incomplete sequence.
- * @property prefixLength - Number of bytes currently present in the prefix.
- */
-interface IncompleteUtf8Sequence {
-	missingLength: number;
-	prefix: Uint8Array;
-	prefixLength: number;
-}
 
 /**
  * Represents the result of reading raw bytes from the logical FileStream.
@@ -76,212 +68,6 @@ interface IncompleteUtf8Sequence {
 export interface ReadBytesResult {
 	bytes: Uint8Array;
 	continuation: ReadContinuation | null;
-}
-
-/**
- * Determines the expected UTF-8 sequence length from its leading byte.
- *
- * UTF-8 characters use between one and four bytes. The leading byte
- * determines the expected sequence length.
- *
- * This function only identifies the expected length; it does not validate
- * the remaining bytes of the sequence.
- *
- * @param b - Unsigned byte to inspect.
- * @returns Expected sequence length (1–4), or 0 for an invalid leading byte.
- */
-function utf8SequenceLength(b: number): number {
-	if (b <= 0x7f) return 1;
-	if ((b & 0xe0) === 0xc0 && b >= 0xc2) return 2;
-	if ((b & 0xf0) === 0xe0) return 3;
-	if ((b & 0xf8) === 0xf0 && b <= 0xf4) return 4;
-	return 0;
-}
-
-/**
- * Checks whether a byte is a UTF-8 continuation byte.
- *
- * Continuation bytes follow the binary pattern 10xxxxxx and are used
- * by multi-byte UTF-8 characters after their leading byte.
- *
- * This only checks the byte pattern, not whether the byte belongs
- * to a valid sequence.
- *
- * @param byte - Unsigned byte to inspect.
- * @returns True if the byte is a continuation byte, otherwise false.
- */
-function isUtf8ContinuationByte(byte: number): boolean {
-	return (byte & 0xc0) === 0x80;
-}
-
-/**
- * Validates the available bytes of a UTF-8 sequence.
- *
- * Checks continuation byte patterns and special UTF-8 restrictions
- * that prevent overlong encodings, surrogate values, and code points
- * outside the valid Unicode range.
- *
- * Incomplete sequences are allowed because the remaining bytes may
- * be available in a subsequent read.
- *
- * @param bytes - Source byte array containing the sequence.
- * @param start - Index of the sequence's leading byte.
- * @param availableLength - Number of currently available bytes, including the leading byte.
- * @throws MarkDbError.corruptedData if the available sequence prefix is invalid.
- */
-function validateUtf8SequencePrefix(bytes: Uint8Array, start: number, availableLength: number): void {
-	const first = bytes[start];
-
-	for (let i = 1; i < availableLength; i++) {
-		const byte = bytes[start + i];
-
-		if (byte === undefined || (byte & 0xc0) !== 0x80) {
-			throw MarkDbError.corruptedData(
-				"Invalid UTF-8 continuation byte."
-			);
-		}
-
-		if (i !== 1) continue;
-
-		if (
-			(first === 0xe0 && byte < 0xa0) ||
-			(first === 0xed && byte > 0x9f) ||
-			(first === 0xf0 && byte < 0x90) ||
-			(first === 0xf4 && byte > 0x8f)
-		) {
-			throw MarkDbError.corruptedData(
-				"Invalid UTF-8 sequence."
-			);
-		}
-	}
-}
-
-/**
- * Inspects and validates an entire UTF-8 byte range.
- *
- * Every complete character is validated. If the range ends in the middle
- * of a multi-byte character, its available bytes are returned as a
- * continuation so they can be completed during the next read.
- *
- * Incomplete sequences are only accepted at the end of the range.
- * Invalid sequences anywhere in the range are treated as corrupted data.
- *
- * The input is expected to start at a valid UTF-8 character boundary.
- *
- * @param bytes - UTF-8 byte range to inspect.
- * @returns Continuation information if the range ends with an incomplete
- * character, otherwise null.
- * @throws MarkDbError.corruptedData if invalid UTF-8 data is encountered.
- */
-function inspectUtf8Range(bytes: Uint8Array): IncompleteUtf8Sequence | null {
-	const total = bytes.byteLength;
-	let offset = 0;
-
-	while (offset < total) {
-		const first = bytes[offset];
-
-		if (first === undefined) {
-			throw MarkDbError.corruptedData("Unexpected end of UTF-8 data.");
-		}
-
-		// Fast path for ASCII
-		if (first <= 0x7f) {
-			offset++;
-			continue;
-		}
-
-		const sequenceLength = utf8SequenceLength(first);
-
-		if (sequenceLength === 0) {
-			throw MarkDbError.corruptedData(
-				"Invalid UTF-8 leading byte."
-			);
-		}
-
-		const remaining = total - offset;
-
-		// Incomplete sequence at the end
-		if (remaining < sequenceLength) {
-			validateUtf8SequencePrefix(bytes, offset, remaining);
-
-			const partial = bytes.slice(offset);
-
-			return {
-				missingLength: sequenceLength - remaining,
-				prefix: bytes.slice(offset),
-				prefixLength: remaining
-			};
-		}
-
-		// Validate complete sequence
-		validateUtf8SequencePrefix(bytes, offset, sequenceLength);
-
-		offset += sequenceLength;
-	}
-
-	return null;
-}
-
-/**
- * Calculates the UTF-8 byte length required to represent the first
- * requested number of Unicode code points.
- *
- * Since UTF-8 characters can occupy different numbers of bytes,
- * this function converts a code point count into the corresponding
- * byte length without splitting multi-byte characters.
- *
- * Each complete sequence is validated before advancing. If fewer
- * complete code points are available than requested, the function
- * returns the byte length of all available complete characters.
- *
- * This counts Unicode code points, not JavaScript UTF-16 code units
- * or user-perceived grapheme clusters.
- *
- * @param bytes - UTF-8 encoded source data.
- * @param count - Maximum number of Unicode code points to process.
- * @returns Number of UTF-8 bytes consumed.
- * @throws MarkDbError.corruptedData if invalid UTF-8 or an incomplete
- * character is encountered before the requested count is reached.
- */
-function getUtf8ByteLengthForCodePoints(bytes: Uint8Array, count: number): number {
-	const total = bytes.byteLength;
-	let offset = 0;
-
-	while (count > 0 && offset < total) {
-		const first = bytes[offset];
-
-		if (first === undefined) {
-			throw MarkDbError.corruptedData("Unexpected end of UTF-8 data.");
-		}
-
-		// ASCII fast path
-		if (first <= 0x7f) {
-			offset++;
-			count--;
-			continue;
-		}
-
-		const sequenceLength = utf8SequenceLength(first);
-
-		if (sequenceLength === 0) {
-			throw MarkDbError.corruptedData(
-				"Invalid UTF-8 leading byte."
-			);
-		}
-
-		if (sequenceLength > total - offset) {
-			throw MarkDbError.corruptedData(
-				"The stream ends inside a UTF-8 character."
-			);
-		}
-
-		validateUtf8SequencePrefix(bytes, offset, sequenceLength);
-
-		offset += sequenceLength;
-		count--;
-	}
-
-	return offset;
 }
 
 /**
