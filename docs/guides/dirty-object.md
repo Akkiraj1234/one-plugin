@@ -1,3 +1,5 @@
+<!-- markdownlint-disable MD010 -->
+
 # DirtyObject guide
 
 Use `DirtyObject<T>` when an application owns mutable structured state that needs change tracking, snapshots, or serialized asynchronous updates. Do not construct one for application settings: `context.setting.getSetting()` already returns the settings manager's tracked proxy. Use the [Settings API reference](../api/settings.md) for that contract.
@@ -46,4 +48,4 @@ await state.save(async (snapshot) => {
 
 If persistence fails, the error propagates and the object remains dirty. Use `getSnapshot()` for a current frozen snapshot without marking the object clean. Use `markClean()` only when external persistence is intentionally handled elsewhere; it updates in-memory state and does not write data.
 
-For the complete method, type, mutation, snapshot, and concurrency contract, see the [DirtyObject API reference](../api/dirty-object.md). Related implementation utilities are documented in the [Utilities API](../api/utilities.md).
+For the complete method, type, mutation, snapshot, and concurrency contract, see the detailed [DirtyObject API reference](../api/dirty-object.md). Related implementation utilities are documented in the [Utilities API](../api/utilities.md).

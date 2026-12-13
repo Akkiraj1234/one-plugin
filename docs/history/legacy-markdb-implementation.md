@@ -781,4 +781,4 @@ Use the pinned commit rather than the branch name when referring to that tempora
 
 ---
 
-This document records the old implementation as it existed. Future development should follow the proposed replacement ADRs rather than treating the old code as the specification. See [MarkDB Architecture](../Architecture/MARKDB.md) for the current navigation entry point.
+This document records the old implementation as it existed. Future development should follow the proposed replacement ADRs rather than treating the old code as the specification. See [MarkDB Architecture](../architecture/markdb.md) for the current navigation entry point.
