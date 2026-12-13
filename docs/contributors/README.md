@@ -1,8 +1,11 @@
 # Contributor documentation
 
-- [Setup](setup.md) — install dependencies and configure a dedicated Obsidian test vault.
-- [Workflow](workflow.md) — choose checks, deploy UI changes, and prepare a pull request.
-- [Scripts](scripts.md) — package commands and their effects.
-- [Roadmap and changelog](roadmap.md) — maintain planning notes and transfer completed work to the changelog.
+Use these pages according to the work you are doing. Each page owns a different part of the contributor experience, so start here and follow links instead of repeating instructions in another guide.
 
-Read the root [contributing guide](../../CONTRIBUTING.md) for project-wide review expectations and [the architecture overview](../architecture/README.md) before making structural changes.
+- [Overview](overview.md) — understand what OnePlugin is and how its applications fit together.
+- [Setup](setup.md) — install dependencies, create a dedicated test vault, and configure local deployment.
+- [Workflow](workflow.md) — choose the right development path, checks, and pull-request content.
+- [Scripts](scripts.md) — look up package commands, their effects, and release warnings.
+- [Roadmap and changelog](roadmap.md) — maintain planning tasks and transfer completed work to the changelog.
+
+The root [contributing guide](../../CONTRIBUTING.md) contains project-wide contribution expectations. Read the [architecture overview](../architecture/README.md) before making structural changes.

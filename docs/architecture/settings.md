@@ -18,11 +18,11 @@ Applications should modify only their own settings namespace. `createContainer(i
 ## Persistence and notifications
 
 - Mutations are tracked by `DirtyObject`.
-- A save is scheduled 1.5 seconds after the first pending mutation; subsequent mutations do not reset that timer.
+- A save is scheduled 1.5 seconds after a mutation; another mutation resets the timer and schedules persistence again.
 - Shutdown flushes pending settings changes.
 - A failed save propagates to the owner and leaves the dirty state available for a later attempt; automatic retries are not provided.
 - `register(path, callback)` uses dot-separated paths and returns an unsubscribe function.
 - A parent listener receives nested changes; a child listener does not receive a parent replacement.
 - Registration does not invoke an initial callback.
 
-See the [settings guide](../guides/settings.md), [`SettingContext`](../../src/core/types.ts), and [ADR 0003](../adr/0003-settings-state-and-change-notifications.md).
+See the [Settings API reference](../api/settings.md), [`SettingContext`](../../src/core/types.ts), and [ADR 0003](../adr/0003-settings-state-and-change-notifications.md).

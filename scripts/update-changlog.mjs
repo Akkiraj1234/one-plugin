@@ -220,7 +220,7 @@ export async function updateChangelog({
     log = console.log,
     error = console.error,
 } = {}) {
-    const ROADMAP_FILE = path.join(root, 'roadmap.md');
+    const ROADMAP_FILE = path.join(root, 'ROADMAP.md');
     const CHANGELOG_FILE = path.join(root, 'changelog.md');
     const PACKAGE_FILE = path.join(root, 'package.json');
     let packageJson;

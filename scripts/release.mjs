@@ -223,7 +223,7 @@ run('git', [
 	'package-lock.json',
 	'manifest.json',
 	'versions.json',
-	'roadmap.md',
+	'ROADMAP.md',
 	'changelog.md',
 ]);
 

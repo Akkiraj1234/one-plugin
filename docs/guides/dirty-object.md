@@ -1,20 +1,49 @@
 # DirtyObject guide
 
-`DirtyObject<T>` from `@modules` wraps a structured-cloneable object in a recursive proxy. Mutations through the proxy update a shared dirty version and optionally call a synchronous `DirtyChange` callback.
+Use `DirtyObject<T>` when an application owns mutable structured state that needs change tracking, snapshots, or serialized asynchronous updates. Do not construct one for application settings: `context.setting.getSetting()` already returns the settings manager's tracked proxy. Use the [Settings API reference](../api/settings.md) for that contract.
+
+## Basic state
+
+Create the object with an initial value, then mutate the proxy returned by `get()`:
 
 ```ts
 import { DirtyObject } from '@modules';
 
-const state = new DirtyObject({ profile: { name: 'Sam' } });
+const state = new DirtyObject({
+	profile: { name: 'Sam' },
+});
+
 state.get().profile.name = 'Alex';
 
 if (state.isDirty) {
-  await state.save(async (snapshot) => storage.write(snapshot));
+	console.log('State changed');
 }
 ```
 
-Use `safeDirty(callback)` or `state.safeDirty(callback)` when reading or mutating across `await` boundaries. `save`, `getSnapshot`, `markClean`, and protected callbacks share an async mutex. `save` passes a deeply frozen snapshot and marks the object clean only after persistence succeeds; failures propagate and leave the previous saved state intact.
+The constructor clones the input. Mutating the proxy does not mutate the original object. Nested plain objects and arrays share the same dirty state.
 
-`markClean()` changes in-memory clean state and does not persist. `holly()` is an alias. `getSavedSnapshot()` returns the last saved or manually cleaned state. Direct synchronous proxy mutations do not acquire the mutex.
+## Asynchronous work
 
-The proxy helpers named `___getOrignal`, `___matchProxy`, and `___getState` are implementation helpers, not application APIs. Supported recursive tracking is for plain objects, null-prototype objects, and standard arrays; class instances and built-ins such as `Map` and `Set` are not recursively tracked.
+Use `safeDirty()` when a read or mutation spans an `await`. It holds the object's mutex until the callback finishes, so protected reads, saves, snapshots, and other callbacks do not interleave:
+
+```ts
+await state.safeDirty(async (current) => {
+	current.profile.name = await loadName();
+});
+```
+
+Synchronous proxy mutations do not acquire the mutex. Protect operations that must remain consistent across asynchronous boundaries.
+
+## Persistence
+
+Pass a persistence callback to `save()`. It receives an immutable snapshot, and the object becomes clean only after the callback succeeds:
+
+```ts
+await state.save(async (snapshot) => {
+	await database.write(JSON.stringify(snapshot));
+});
+```
+
+If persistence fails, the error propagates and the object remains dirty. Use `getSnapshot()` for a current frozen snapshot without marking the object clean. Use `markClean()` only when external persistence is intentionally handled elsewhere; it updates in-memory state and does not write data.
+
+For the complete method, type, mutation, snapshot, and concurrency contract, see the [DirtyObject API reference](../api/dirty-object.md). Related implementation utilities are documented in the [Utilities API](../api/utilities.md).
