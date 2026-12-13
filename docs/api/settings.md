@@ -1,3 +1,5 @@
+<!-- markdownlint-disable MD010-->
+
 # Settings API reference
 
 Applications receive settings through `ApplicationContext.setting`. The runtime owns one shared settings store, merges application defaults with saved values, tracks mutations, and persists changes. Applications must not construct or save a settings manager.
@@ -8,10 +10,7 @@ The application-facing contract is `SettingContext` in [`src/core/types.ts`](../
 interface SettingContext {
 	createContainer(id: string): HTMLElement;
 	getSetting(): Record<string, unknown>;
-	register(
-		id: string,
-		callback: (value: unknown) => void,
-	): () => void;
+	register(id: string, callback: (value: unknown) => void): () => void;
 }
 ```
 
@@ -35,11 +34,11 @@ Use only your own application namespace. A path such as `example.theme` means th
 
 ## API surface
 
-| Method | Returns | Behavior |
-| --- | --- | --- |
-| `createContainer(id)` | `HTMLElement` | Returns the existing or new UI container associated with the ID. |
-| `getSetting()` | `Record<string, unknown>` | Returns the current mutable, tracked settings object. |
-| `register(id, callback)` | `() => void` | Registers a change listener and returns its unsubscribe function. |
+| Method                   | Returns                   | Behavior                                                          |
+| ------------------------ | ------------------------- | ----------------------------------------------------------------- |
+| `createContainer(id)`    | `HTMLElement`             | Returns the existing or new UI container associated with the ID.  |
+| `getSetting()`           | `Record<string, unknown>` | Returns the current mutable, tracked settings object.             |
+| `register(id, callback)` | `() => void`              | Registers a change listener and returns its unsubscribe function. |
 
 The settings manager, dirty tracker, timers, and persistence methods are internal.
 
@@ -134,4 +133,3 @@ Listener failures are isolated by the settings manager, but application callback
 - [Application development](../guides/application-development.md) — how to define, implement, and register an application.
 - [Settings architecture](../architecture/settings.md) — internal loading, tracking, and persistence behavior.
 - [ADR 0003](../adr/0003-settings-state-and-change-notifications.md) — settings state and notification design.
-

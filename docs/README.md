@@ -1,35 +1,56 @@
 # OnePlugin documentation
 
-This is the canonical developer documentation for OnePlugin, an Obsidian plugin that hosts independently loaded applications and shared services.
+This is the canonical documentation tree for OnePlugin, an Obsidian plugin
+that hosts independently loaded applications and shared services.
 
 ## Choose a starting point
 
-- **New contributor:** understand the [onePlugin](./contributors/overview.md) then [Set up the repository](contributors/setup.md), then follow [the contribution workflow](contributors/workflow.md).
-- **Maintainer planning a release:** Read the [roadmap and changelog guide](contributors/roadmap.md).
-- **Understanding the system:** Read [the architecture overview](architecture/README.md), then [the runtime flow](architecture/runtime.md).
-- **Building an application:** Start with [application development](guides/application-development.md) and [the application-facing API reference](api/README.md).
-- **Working on a subsystem:** Use the [subsystem guides](architecture/README.md#subsystem-guides).
-- **Changing an architectural boundary:** Check the [ADR index](adr/README.md) before proposing a change.
+| If you are… | Start with | Then read |
+| --- | --- | --- |
+| New to the repository | [Contributor index](contributors/README.md) | [Overview](contributors/overview.md), [setup](contributors/setup.md), and [workflow](contributors/workflow.md) |
+| Building an application | [Application development guide](guides/application-development.md) | [Application API](api/applications.md), [context guide](guides/application-context.md), and the APIs your application uses |
+| Understanding the runtime | [Architecture index](architecture/README.md) | [Runtime architecture](architecture/runtime.md) and [Runtime Development Guide](guides/runtime-development.md) |
+| Looking up a method or return value | [API reference](api/README.md) | The focused API page for that contract |
+| Changing a design boundary | [ADR index](adr/README.md) | The owning ADR, then the related architecture page |
+| Running checks or preparing a release | [Package scripts](contributors/scripts.md) | [Setup](contributors/setup.md) and [roadmap/changelog](contributors/roadmap.md) |
+| Looking for historical behavior | [History index](history/README.md) | The document marked as historical |
+| Using the plugin | [User documentation](users/README.md) | User-facing pages as they become available |
 
-## Documentation map
+## Documentation categories
 
-| Area                                   | Purpose                                                                                      |
-| -------------------------------------- | -------------------------------------------------------------------------------------------- |
-| [Architecture](architecture/README.md) | System boundaries, runtime flow, settings, MarkDB, applications, and build behavior.         |
-| [Guides](guides/README.md)             | Task-oriented instructions for application authors and contributors.                         |
-| [API reference](api/README.md)         | Public exports from `@modules` and their supported usage.                                    |
-| [Contributors](contributors/README.md) | Setup, tests, deployment, review, roadmap, and release boundaries.                           |
-| [ADRs](adr/README.md)                  | Accepted architectural decisions and their history.                                          |
-| [User documentation](users/README.md)  | User-facing documentation; currently limited because the product is still under development. |
+- [Architecture](architecture/README.md) explains the current structure,
+  ownership, relationships, and runtime workflows.
+- [Guides](guides/README.md) explain how to complete a development task.
+- [API reference](api/README.md) defines public names, signatures, return
+  values, errors, and supported behavior.
+- [Contributors](contributors/README.md) covers repository setup, checks,
+  workflow, scripts, and planning maintenance.
+- [ADRs](adr/README.md) record important decisions, alternatives, and
+  consequences. They are not implementation tutorials.
+- [History](history/README.md) preserves behavior from superseded versions and
+  is not a source for current implementation.
+- [Users](users/README.md) contains user-facing product documentation.
 
-## Guides and API reference
+## How the categories connect
 
-Use a guide when you need to complete a development task and want the recommended sequence, examples, and project conventions. Use the API reference when you need the exact public contract: exported names, method signatures, parameters, return values, errors, and supported behavior.
+Start with a category index, then follow its topic link. A topic should answer
+one kind of question and link outward instead of copying another page:
 
-For example, start with [Application development](guides/application-development.md) to learn how to build and register an application, then use the [API reference](api/README.md) to look up the settings, MarkDB, or utility APIs used by that application. Architecture pages explain internal design and boundaries; they are not substitutes for the public API contract.
+```text
+Category index
+  -> guide for the task
+      -> API reference for exact calls and return values
+          -> architecture for ownership and implementation location
+              -> ADR for rationale and consequences
+```
+
+If a page describes a public contract, keep the authoritative detail in the
+API reference. If it describes current internal design, keep it in
+architecture. If it explains why a design was chosen, keep it in an ADR.
 
 ## Source of truth
 
-Documentation describes the current implementation in `src/`, `tests/`, `scripts/`, and the root configuration files. If a guide and the implementation disagree, verify the source and update the guide. Planned or placeholder behavior is labeled explicitly.
-
-This `docs/` tree is the single canonical documentation location. Keep topic-specific detail in one page and link to it from indexes and related guides instead of duplicating it.
+Documentation follows the current source in `src/`, tests, scripts, and root
+configuration. Planned or placeholder behavior is labeled explicitly. When a
+page and the implementation disagree, verify the source and update the owning
+page rather than adding a second explanation.

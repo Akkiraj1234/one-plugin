@@ -1,40 +1,97 @@
 # MarkDB architecture
 
-MarkDB is a runtime-owned text database manager backed by the Obsidian vault adapter. Applications receive only `open`, `create`, `close`, and `delete` through `MarkDbApplicationApi`.
+MarkDB is the runtime-owned text database service. It gives applications a
+restricted API while keeping database instances, files, indexes, write-ahead
+logs, and persistence coordination inside `src/core/markdb/`.
 
 ## Layers
 
-```mermaid
-flowchart TD
-    A[Application] --> API[MarkDbApplicationApi]
-    API --> DB[MarkDbDatabase]
-    DB --> FS[FileStream]
-    FS --> CM[ChunkManager]
-    FS --> IM[IndexManager]
-    FS --> WAL[WAL]
-    FS --> V[Obsidian DataAdapter]
+```text
+ApplicationContext.markdb
+        |
+MarkDbApplicationApi
+        |
+MarkDb manager
+        |
+MarkDbDatabase instances
+        |
+FileStream + ChunkManager + IndexManager + WAL
+        |
+Obsidian DataAdapter
 ```
 
-The manager owns database instances, scheduling, persistence, initialization, default-database validation, and shutdown. `FileStream`, `ChunkManager`, `IndexManager`, and WAL types are internal storage components; they are not the application-facing database API even when selected types are re-exported from `@modules` for lower-level consumers.
+The application-facing boundary is defined in
+[`src/core/types.ts`](../../src/core/types.ts) and re-exported as a type from
+[`src/modules/markdb.ts`](../../src/modules/markdb.ts). Applications can open,
+create, close, and delete databases through that boundary. They do not create
+the manager, access the vault adapter directly for MarkDB files, or depend on
+the manager's internal maps.
 
-## Current behavior
+## Runtime ownership
 
-- Only the `text` database type is supported.
-- Database names accept letters, numbers, `_`, and `-`.
-- Database data is persisted under the configured relative vault root.
-- Logical reads and mutations use UTF-8 byte offsets, not JavaScript character or UTF-16 indexes.
-- Mutations are held in memory and saved on a shared 1.5-second schedule; `flush()` or manager shutdown forces persistence.
-- The default `oneplugin` database is created and validated by the runtime.
-- MarkDB uses stable error categories such as invalid argument/state, not found, already exists, I/O, corrupted data, and recovery failure.
+The runtime initializes one `MarkDb` manager using the configured relative
+storage path. It ensures the default `oneplugin` database exists before
+applications start. The manager tracks open instances and coordinates shared
+saves. Closing a database flushes it before removing the instance from the
+manager; deleting a database closes it and removes its storage.
+
+Database names and storage paths are validated before adapter operations.
+MarkDB uses stable error categories such as invalid arguments, not found,
+already exists, I/O failure, corrupted data, and recovery failure. See the
+[MarkDB API](../api/markdb.md) for operations and error handling.
+
+## Data and persistence flow
+
+`MarkDbDatabase` owns the in-memory pending text and dirty state for one
+database. Text mutations notify listeners and schedule manager persistence.
+The manager serializes writes across databases, writes through `FileStream`,
+and marks the database clean only after the write succeeds. Runtime shutdown
+flushes the manager before the plugin unloads.
+
+There is currently a source-level mismatch in this path: `MarkDbDatabase`
+calls `FileStream.read()` and `FileStream.write()`, while the active stream
+class declares `readBytes()` and `readString()` and has its write methods
+commented out. TypeScript reports this mismatch. The architecture describes the
+intended ownership boundary; resolving the implementation mismatch requires a
+separate source change.
+
+`FileStream` exposes logical UTF-8 byte offsets over physical chunk files. The
+chunk, index, and WAL components are implementation layers used to represent
+and persist that stream; application code should not depend on their file
+layout. The current `FileStream.initialize()` constructs the WAL and loads the
+physical index, but its recovery call is disabled in source. Automatic WAL
+replay is therefore not a current runtime guarantee.
 
 ## Storage components
 
-`MarkDb` validates the configured relative root, creates the database directories, manages open handles, schedules saves, and validates the plugin-owned default database. `MarkDbDatabase` presents text operations and change listeners while keeping pending content and dirty state private to the manager boundary.
+| Component | Current responsibility |
+| --- | --- |
+| `FileStream` | Reads and writes logical text using UTF-8 byte positions over the stored chunks. |
+| `ChunkManager` | Tracks physical chunk ordering and chunk-level storage operations. |
+| `IndexManager` | Loads and publishes the current line-oriented file index and validates its entries. |
+| `WAL` | Provides WAL creation, append, read, and cleanup primitives for storage consumers. |
+| `MarkDbDatabase` | Owns one database's pending value, listeners, dirty state, and flush request. |
+| `MarkDb` | Owns database lifecycle, the shared save mutex/timer, root initialization, and default database setup. |
 
-`FileStream` presents a logical UTF-8 byte stream over physical chunk files. `ChunkManager` owns chunk identity and ordering, `IndexManager` owns physical location indexes, and the WAL records storage operations needed for recovery. These components coordinate through FileStream; they do not define application records or application indexes.
+The accepted [WAL ADR](../adr/0006-markdb-write-ahead-logging-and-recovery-strategy.md) and
+[index ADR](../adr/0007-markdb-index-management-and-synchronization-strategy.md) describe the
+intended recovery and publication boundaries. Their V1 implementation notes
+are important: the current index is a flat snapshot and does not replay a WAL
+on load, and application-defined indexes are not a current API. The
+[FileStream ADR](../adr/0005-filestream-architecture-and-chunk-based-storage.md) remains proposed, so
+it must not be presented as an accepted public contract.
 
-The physical format is deliberately human-readable. Storage validation rejects invalid headers, malformed UTF-8, unsafe ranges, and inconsistent metadata rather than silently replacing data. The detailed storage decisions remain in the [MarkDB ADRs](../adr/README.md).
+## Boundaries and cautions
 
-Read [MarkDB usage](../guides/markdb.md) for supported application operations. Consult [ADR 0004](../adr/0004-markdb-architecture-and-persistence-strategy.md), [ADR 0005](../adr/0005-filestream-architecture-and-chunk-based-storage.md), [ADR 0006](../adr/0006-markdb-write-ahead-logging-and-recovery-strategy.md), and [ADR 0007](../adr/0007-markdb-index-management-and-synchronization-strategy.md) for the decisions behind the storage design.
+- MarkDB currently stores text; byte offsets refer to UTF-8 encoded text, not
+  JavaScript UTF-16 string indexes.
+- The configured root is a relative vault path. MarkDB creates its root and
+  `databases` directory through Obsidian's adapter.
+- The database API is the compatibility boundary. Physical files, chunk IDs,
+  index snapshots, and WAL records may change without becoming application API.
+- MarkDB internals are not a substitute for the application lifecycle. The
+  runtime owns initialization and shutdown.
 
-For historical context only, see [the legacy MarkDB implementation](../history/legacy-markdb-implementation.md).
+Read the [MarkDB guide](../guides/markdb.md) before changing
+storage behavior, and review the relevant accepted ADRs before changing a
+recovery or index boundary.

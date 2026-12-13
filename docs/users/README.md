@@ -1,7 +1,12 @@
 # User documentation
 
-OnePlugin is still under development and does not yet have a complete user guide.
+This section is for people using OnePlugin inside Obsidian. The product is
+still under development, so the user guide is intentionally small while the
+runtime and application foundations are being built.
 
-For project development, use the [developer documentation](../README.md). Do not treat source folders that are not registered in `src/registry.ts` as active user-facing features; for example, `newTab` is present in the source tree but is not currently registered.
+When user-facing features are ready, add one topic page here and link it from
+this index. Do not place contributor setup, API contracts, or architecture
+details in this section.
 
-soon it be come.
+For development work, use the [developer documentation](../README.md). Source
+and architecture details do not belong in this user-facing section.

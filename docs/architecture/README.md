@@ -1,46 +1,36 @@
 # Architecture
 
-OnePlugin is a single Obsidian plugin runtime that hosts independently defined applications. The plugin owns startup, shared services, and shutdown; applications own their feature behavior and resources.
+This section explains how the current OnePlugin runtime is structured, which
+component owns each responsibility, and how the components work together. It
+does not define public method contracts or record design rationale.
 
-```mermaid
-flowchart TD
-    O[Obsidian] --> M[src/main.ts]
-    M --> R[src/core/runtime.ts]
-    R --> S[Settings manager]
-    R --> D[MarkDB manager]
-    R --> C[ApplicationContext]
-    C --> A[Registered applications]
-    R --> W[Collected widget definitions]
-```
+Use the [API reference](../api/README.md) for public contracts, the
+[developer guides](../guides/README.md) for task instructions, and the
+[ADR index](../adr/README.md) for decisions and their consequences.
 
-The widget collection exists in the current runtime, but there is no supported widget communication API. Treat it as reserved infrastructure, not as an application integration contract.
+## Topic map
 
-## System boundaries
+| Topic | Read this when you need to understand… | Implementation |
+| --- | --- | --- |
+| [Runtime](runtime.md) | Plugin startup, shutdown, shared services, and failure boundaries. | [`src/core/runtime.ts`](../../src/core/runtime.ts), [`src/main.ts`](../../src/main.ts) |
+| [Applications](applications.md) | Definitions, registration, ownership, context, and lifecycle relationships. | [`src/core/types.ts`](../../src/core/types.ts), [`src/registry.ts`](../../src/registry.ts) |
+| [Settings](settings.md) | Shared settings ownership, tracking, notifications, and persistence. | [`src/core/platform/settings/`](../../src/core/platform/settings/) |
+| [MarkDB](markdb.md) | Database ownership, persistence layers, and storage boundaries. | [`src/core/markdb/`](../../src/core/markdb/) |
+| [Modules](modules.md) | Public exports and the boundary between reusable modules and internals. | [`src/modules/`](../../src/modules/), [`src/utils/`](../../src/utils/) |
+| [Build](build.md) | TypeScript bundling, generated output, and CSS assembly. | [`esbuild.config.mjs`](../../esbuild.config.mjs), [`scripts/build/`](../../scripts/build/) |
+| [Widgets](widgets.md) | The current placeholder status of widget definitions. | [`src/core/types.ts`](../../src/core/types.ts) |
 
-- **Plugin entry point:** `src/main.ts` delegates Obsidian lifecycle callbacks to `OnePluginRuntime`.
-- **Composition root:** `src/registry.ts` explicitly registers application definitions.
-- **Runtime:** `src/core/runtime.ts` initializes settings and MarkDB, creates contexts, loads applications independently, and performs cleanup.
-- **Application contracts:** `src/core/types.ts` defines definitions, contexts, and lifecycle methods.
-- **Public modules:** `src/modules/index.ts` is the application-facing export boundary.
-- **Internal services:** `src/core/` and `src/utils/` contain implementation details unless re-exported through `@modules`.
+## Suggested reading paths
 
-## Subsystem guides
+- New contributor: [Runtime](runtime.md) → [Applications](applications.md) →
+  the relevant subsystem page.
+- Application author: [Applications](applications.md) → [Application contracts
+  API](../api/applications.md) → [Application Development](../guides/application-development.md).
+- Runtime contributor: [Runtime Development Guide](../guides/runtime-development.md)
+  → the owning architecture page → the relevant ADR.
+- MarkDB contributor: [MarkDB](markdb.md) → [MarkDB API](../api/markdb.md) →
+  the owning MarkDB ADR listed in the [ADR ownership map](../adr/README.md#decision-ownership).
 
-- [Runtime and plugin infrastructure](runtime.md)
-- [Applications and application development](applications.md)
-- [Settings](settings.md)
-- [MarkDB](markdb.md)
-- [Build and styling](build.md)
-- [Widget status](widgets.md)
-- [DirtyObject internals](../api/dirty-object.md)
-
-## Architectural decisions
-
-See the [ADR index](../adr/README.md) for accepted decisions about application boundaries, settings, MarkDB persistence, storage, recovery, indexing, and styling.
-
-## Important status distinctions
-
-- An application becomes active only when its definition is registered in `src/registry.ts`.
-- `hobbyManager` is registered. `newTab` has source files and metadata but is not registered.
-- `WidgetDefinition` is a placeholder type; widget runtime behavior and communication are not finalized.
-- The public application API is narrower than the internal classes used to implement it.
+Each topic page labels inactive, proposed, or placeholder behavior. Treat the
+current source and tests as the implementation reference when a proposed ADR
+or historical document differs from the running code.

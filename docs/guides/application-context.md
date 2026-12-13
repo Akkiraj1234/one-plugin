@@ -1,37 +1,61 @@
-<!-- markdownlint-disable MD010 -->
+<!-- markdownlint-disable MD010-->
 
-# Application context
+# Application context guide
 
-Every registered application receives an `ApplicationContext` during `initialize(context)`. It provides access to Obsidian and OnePlugin's shared services without exposing their internal implementations.
-
-The interface is defined in [`src/core/types.ts`](../../src/core/types.ts):
+Use the `ApplicationContext` you receive in `initialize(context)` to access
+Obsidian and OnePlugin capabilities. Do not create replacement settings or
+MarkDB services.
 
 ```ts
-interface ApplicationContext {
-	app: App;
-	plugin: Plugin;
-	setting: SettingContext;
-	markdb: MarkDbApplicationApi;
+import type { Application, ApplicationContext } from '@/core/types';
+
+class ExampleApplication implements Application {
+	private context?: ApplicationContext;
+	private unsubscribe?: () => void;
+
+	async initialize(context: ApplicationContext): Promise<void> {
+		this.context = context;
+		this.unsubscribe = context.setting.register(
+			'example.enabled',
+			(value) => this.applyEnabled(value),
+		);
+
+		// Prepare application-owned state here.
+	}
+
+	async start(): Promise<void> {}
+
+	async destroy(): Promise<void> {
+		this.unsubscribe?.();
+		this.unsubscribe = undefined;
+		this.context = undefined;
+	}
+
+	private applyEnabled(value: unknown): void {
+		// Validate and apply the application's setting.
+		void value;
+	}
 }
 ```
 
-## Capabilities
+## Use each capability
 
-- **`app` — Obsidian application instance.** Provides access to host APIs such as the vault, workspace, and metadata cache. See the [Obsidian App and Vault documentation](https://docs.obsidian.md/plugins/vault).
+- `app` and `plugin` provide Obsidian host APIs. Follow the relevant [Obsidian
+  plugin documentation](https://docs.obsidian.md/plugins/build).
+- `setting` provides the application's tracked settings object, UI container,
+  and change subscriptions. Use the [Settings API](../api/settings.md) for
+  signatures and behavior.
+- `markdb` provides the restricted database manager. Use the [MarkDB guide](markdb.md)
+  for the common workflow and the [MarkDB API](../api/markdb.md) for the full
+  returned-handle contract.
 
-- **`plugin` — OnePlugin instance.** Provides access to Obsidian's plugin APIs, including commands, events, views, and plugin data. See the [Obsidian plugin development guide](https://docs.obsidian.md/plugins/build).
+## Boundaries
 
-- **`setting` — Shared settings capability.** Provides access to application settings, settings UI containers, and change subscriptions. See the [Settings API reference](../api/settings.md) for the contract and usage.
+The context is the supported runtime/application boundary. Do not reach into
+runtime managers, the settings tab, MarkDB storage files, or another
+application's private implementation. Use the [public module API](../api/README.md)
+for reusable utilities.
 
-- **`markdb` — Restricted database capability.** Provides applications with `open`, `create`, `close`, and `delete` operations without exposing the internal MarkDB manager. See the [MarkDB guide](markdb.md) and [MarkDB API reference](../api/markdb.md).
-
-## Context boundaries
-
-The context is the supported boundary between applications and the runtime.
-
-- Do not access internal runtime managers or settings implementation details.
-- Do not create separate settings or MarkDB managers.
-- Do not depend on another application's private implementation.
-- Use the shared [public API modules](../api/README.md) for reusable functionality.
-
-For more about how applications receive and use the context, see [Application development](application-development.md) and [Application lifecycle](application-lifecycle.md).
+Read the [Application contracts API](../api/applications.md) for the exact
+context shape and the [Application lifecycle guide](application-lifecycle.md)
+for when the context is available and when resources must be released.

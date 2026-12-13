@@ -1,36 +1,73 @@
 # Application architecture
 
-Applications are independent feature units under `src/apps/<application>/`. Shared behavior belongs in `src/core/`; an application must not reach into another application's private implementation.
+An application is an independently managed feature unit under `src/apps/`.
+The runtime owns its lifecycle; the application owns its UI, state, and
+feature behavior.
 
-## Definition and lifecycle
+## Definition and instance
 
-An `ApplicationDefinition` contains `id`, `name`, `default_settings`, optional `widgets`, and a `create()` factory. The created `Application` implements:
+[`ApplicationDefinition`](../../src/core/types.ts) is static metadata plus a
+factory. The exact fields and lifecycle signatures belong to the
+[Application contracts API](../api/applications.md). Definitions are not
+instances: a definition may be collected at startup, while its instance only
+exists after the runtime calls `create()`.
 
-```ts
-initialize(context: ApplicationContext): Promise<void>;
-start(): Promise<void>;
-destroy(): Promise<void>;
+## Registration and ownership
+
+Registration is explicit and static:
+
+```text
+src/registry.ts
+  -> ApplicationRegistry
+      -> registered ApplicationDefinition values
+          -> OnePluginRuntime
+              -> application instances
 ```
 
-Registration is explicit. The current composition root is [`src/registry.ts`](../../src/registry.ts), and IDs must be unique and identify the application's settings namespace.
+`ApplicationRegistry` rejects duplicate IDs. There is no directory scanning or
+automatic activation based on a folder existing. The current registry activates
+`hobbyManager`; `newTab` has source files and metadata but is not registered,
+so it is not part of the current runtime.
 
-## Application context
+Application-specific implementation belongs in `src/apps/<app>/`. Shared
+services belong in `src/core/` or the selected [modules boundary](modules.md).
+An application must not import another application's private implementation.
 
-The runtime supplies the Obsidian `app` and `plugin`, a `SettingContext`, and the restricted MarkDB API. See [Application Context](../guides/application-context.md) and the [API reference](../api/README.md).
+## Context boundary
 
-## Source layout
+The runtime gives each application an [`ApplicationContext`](../../src/core/types.ts)
+containing:
 
-| Area | Current example |
-| --- | --- |
-| Registered application | [`src/apps/hobbyManager/`](../../src/apps/hobbyManager/) |
-| Source present but not registered | [`src/apps/newTab/`](../../src/apps/newTab/) |
-| Application metadata | `metadata.ts` in the application directory |
-| Application implementation | `index.ts` and nearby application-owned modules |
+- the Obsidian `App` and plugin instance;
+- a `SettingContext` for the application's settings namespace and UI container;
+- a restricted `MarkDbApplicationApi` for database operations.
 
-## UI and styling
+The context is capability-based. It does not expose the setting tab, runtime
+maps, MarkDB manager, storage files, or another application's context. See the
+[Settings API](../api/settings.md) and [MarkDB API](../api/markdb.md) for the
+public operations.
 
-Applications own their UI and application-specific styles. Global `index.css` files are discovered and combined during the build; `shadow.css` is explicitly imported as text for Shadow DOM injection. Read [Build and styling](build.md) and [ADR 0002](../adr/0002-application-styling-and-css-build.md) before changing this area.
+## Lifecycle behavior
 
-## Before modifying an application
+The runtime initializes shared services before calling application hooks. It
+then calls `create()`, `initialize(context)`, and `start()` for each registered
+definition. Applications are loaded independently: a failure is recorded and
+cleaned up without blocking the other registered applications.
 
-Trace its metadata, registration, lifecycle implementation, settings access, MarkDB access, UI resources, and tests. Add or update focused tests and verify that a failure or unload cannot leak resources. Do not depend on widget communication or another application's private state.
+During shutdown, every successfully running application is asked to `destroy()`
+in reverse running-map order. Because startup is parallel, this is the reverse
+order in which successful loads were recorded, not a promised registration
+order. A rejection is logged, but cleanup continues.
+Applications should release their own listeners, views, DOM nodes, timers, and
+other resources through the owning lifecycle boundary.
+
+For implementation steps and a small application skeleton, see [Application
+Development](../guides/application-development.md). For the exact startup and
+shutdown sequence, see [Application Lifecycle](../guides/application-lifecycle.md).
+
+## Styling and future boundaries
+
+Application CSS follows the build rules in [Build](build.md) and the accepted
+[styling ADR](../adr/0002-application-styling-and-css-build.md). Widget definitions are
+currently placeholders; do not treat them as a usable communication or render
+API. See [Widgets](widgets.md).

@@ -22,10 +22,12 @@ Before making changes, read the documentation related to the area you want to wo
 
 1. Read the relevant architecture guides and ADRs before changing existing behaviour or structure.
 2. Keep changes focused on the area you are working on.
-3. Add or update tests when changing behaviour.
-4. For UI changes, run `npm run deploy-test` against the dedicated test vault and reload the plugin.
-5. Before opening a pull request, run the relevant tests, `npm run lint`, and `npm run build`.
-6. Review `git status` and your diff. Do not include `workflow.json`, generated `build/` output, secrets, or unrelated files.
+3. Check existing issues and discuss substantial changes before implementation; work on a separate branch.
+4. Preserve compatibility-sensitive IDs, settings keys, public exports, and saved data formats.
+5. Add or update tests when changing behaviour.
+6. For UI changes, run `npm run deploy-test` against the dedicated test vault and reload the plugin.
+7. Before opening a pull request, run the relevant tests, `npm run lint`, and `npm run build`.
+8. Review `git status` and your diff. Do not include `workflow.json`, generated `build/` output, secrets, or unrelated files.
 
 ## Core and shared modules
 
@@ -65,7 +67,7 @@ Applications contain their own feature logic and are located under [`src/apps/`]
 
 You can contribute by creating new applications, improving existing features, fixing application bugs, or improving their UI.
 
-Applications must follow the existing application architecture and use the supported shared APIs from `@modules`. Use the application context to access shared services. Do not access private runtime internals or another application's private implementation.
+Applications must follow the existing application architecture and use the supported shared APIs from the [`src/modules`](../api/README.md) barrel. Use the application context to access shared services. Do not access private runtime internals or another application's private implementation.
 
 **Read these documents before contributing:**
 

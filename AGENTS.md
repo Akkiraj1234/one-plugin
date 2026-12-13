@@ -10,7 +10,9 @@ Before making a change, read the relevant parts of:
 
 - [Developer documentation index](docs/README.md) to locate the right guide.
 - [Contributing guide](CONTRIBUTING.md) for project contribution expectations.
-- [Architecture overview](ARCHITECTURE.md) and the relevant guide under [docs/architecture](docs/architecture/).
+- [Architecture overview](ARCHITECTURE.md) and the relevant topic under [docs/architecture](docs/architecture/).
+- The [API reference](docs/api/README.md) when changing or using a public contract.
+- The [developer guides index](docs/guides/README.md) when following a task-oriented workflow.
 - [Development setup and workflow](docs/contributors/README.md) when setup, deployment, or Obsidian UI testing is involved.
 - [Package script reference](docs/contributors/scripts.md) before running project commands.
 - Relevant [architecture decision records](docs/adr/README.md) before changing an area with recorded design decisions.
@@ -104,9 +106,16 @@ Use the current project structure:
 - `src/core/types.ts` — shared application, settings, and lifecycle contracts.
 - `src/core/markdb/` — MarkDB implementation.
 - `src/apps/` — application implementations and their metadata.
-- `tests/markdb/` — MarkDB tests.
+- `tests/runtime/` — runtime, settings, MarkDB, FileStream, WAL, index, and utility tests.
 - `tests/scripts/` — development-tooling tests.
-- `docs/`, `docs/users/`, and `docs/adr/` — developer guides, user documentation, and architecture decision records.
+- `docs/` — canonical documentation index.
+- `docs/contributors/` — repository setup, workflow, scripts, and planning maintenance.
+- `docs/guides/` — task-oriented development instructions.
+- `docs/api/` — public contracts, signatures, return values, and errors.
+- `docs/architecture/` — current system structure, ownership, and workflows.
+- `docs/adr/` — architecture decision records and rationale.
+- `docs/history/` — superseded implementation notes.
+- `docs/users/` — user-facing product documentation.
 - `esbuild.config.mjs` — build configuration; generated output is written under `build/<package-name>/`.
 - `scripts/` — deployment, changelog, version, and release tooling.
 
@@ -114,7 +123,7 @@ Do not create or assume a `src/widgets/` feature directory. Widget communication
 
 The registry currently registers Hobby Manager. Do not assume that an application is active merely because its source or metadata exists; follow the actual registration path.
 
-For detailed ownership and runtime behavior, consult [ARCHITECTURE.md](ARCHITECTURE.md) and the relevant guide under [docs/architecture](docs/architecture/).
+For detailed ownership and runtime behavior, consult the [architecture index](docs/architecture/README.md) and the relevant topic page. Use the [runtime development guide](docs/guides/runtime-development.md) for practical runtime changes.
 
 ## Coding Style and Implementation Rules
 
@@ -184,7 +193,10 @@ These rules describe how to approach implementation. They do not require copying
 - Keep documentation factual and aligned with the current implementation.
 - Clearly label planned or reserved functionality as planned; do not describe it as available.
 - Use [docs/README.md](docs/README.md) to navigate the documentation set.
-- Put development setup and command instructions in `docs/contributors/`, user-facing feature guidance in `docs/users/`, and significant architectural decisions in `docs/adr/`.
+- Keep root and category README files focused on navigation and document ownership.
+- Give each concept one authoritative page. Replace repeated explanations with a concise summary and a relative link to the owning page.
+- Put development setup, workflow, commands, and planning maintenance in `docs/contributors/`; task-oriented development instructions in `docs/guides/`; public contracts in `docs/api/`; current system design in `docs/architecture/`; user-facing feature guidance in `docs/users/`; historical behavior in `docs/history/`; and significant architectural decisions in `docs/adr/`.
+- Keep guides focused on how to complete a task, API pages focused on exact contracts, architecture pages focused on current ownership and relationships, and ADRs focused on rationale and consequences. Do not use one category as a duplicate of another.
 - Link to the owning source file when implementation detail needs a source of truth. Explain the design briefly instead of duplicating large code descriptions.
 - Update indexes and nearby cross-references when adding, moving, or renaming a guide.
 - Verify relative Markdown links, referenced file paths, and command names after documentation edits.
@@ -193,7 +205,7 @@ These rules describe how to approach implementation. They do not require copying
 
 Use the package scripts rather than recreating their commands. Run commands from the repository root.
 
-- `npm run test:markdb` — run MarkDB tests.
+- `npm run test:plugin` — run runtime and plugin tests under `tests/runtime/`.
 - `npm run test:scripts` — run development-script tests.
 - `npm test` — run both test groups.
 - `npm run lint` — run ESLint.
@@ -204,7 +216,7 @@ Use the package scripts rather than recreating their commands. Run commands from
 
 Start with the focused test for the changed area. Run lint, the full test suite, and the production build when appropriate to the scope. Use `npm run deploy-test` only when UI or Obsidian integration testing is needed and after confirming that the configured destination is a dedicated test vault. Read [docs/contributors/scripts.md](docs/contributors/scripts.md) for command effects and release-related behavior.
 
-For filesystem tests, follow existing test patterns and use temporary directories. Do not add tests that depend on a developer's personal vault or machine-specific paths.
+For runtime and filesystem tests, follow existing test patterns and use temporary directories or the existing test adapters. Do not add tests that depend on a developer's personal vault or machine-specific paths.
 
 ## Versioning, Git, and Release Safety
 

@@ -1,53 +1,83 @@
-# Runtime and plugin infrastructure
+# Runtime architecture
 
-`OnePluginRuntime` owns shared startup and shutdown. It does not define application behavior or expose its internal maps and managers to applications.
+The runtime is the owner of OnePlugin's shared services and application
+lifecycle. Obsidian calls the plugin entry point; [`OnePluginRuntime`](../../src/core/runtime.ts)
+does the orchestration.
 
-## Important files
+## Ownership
 
-| File | Responsibility |
+| Component | Responsibility |
 | --- | --- |
-| [`src/main.ts`](../../src/main.ts) | Obsidian `Plugin` entry point. |
-| [`src/registry.ts`](../../src/registry.ts) | Explicit application registration. |
-| [`src/core/registry.ts`](../../src/core/registry.ts) | Definition storage and duplicate-ID rejection. |
-| [`src/core/runtime.ts`](../../src/core/runtime.ts) | Shared service initialization and lifecycle coordination. |
-| [`src/core/types.ts`](../../src/core/types.ts) | Application contracts. |
+| [`src/main.ts`](../../src/main.ts) | Bridges Obsidian's `onload`/`onunload` hooks to the runtime. |
+| [`src/registry.ts`](../../src/registry.ts) | Statically registers the application definitions that may run. |
+| [`ApplicationRegistry`](../../src/core/registry.ts) | Stores definitions and rejects duplicate IDs. |
+| [`OnePluginRuntime`](../../src/core/runtime.ts) | Creates shared services, loads applications, records failures, and shuts down resources. |
+| [`src/core/types.ts`](../../src/core/types.ts) | Defines the application, context, settings, MarkDB, and placeholder widget contracts. |
 
-## Startup flow
+The runtime owns application instances after a definition's `create()` method
+returns. An application receives capabilities through `ApplicationContext`;
+it does not receive the runtime's internal maps, setting tab, MarkDB manager,
+or other applications.
 
-```mermaid
-sequenceDiagram
-    participant O as Obsidian
-    participant P as OnePlugin
-    participant R as OnePluginRuntime
-    participant S as Settings
-    participant D as MarkDB
-    participant A as Applications
+## Startup
 
-    O->>P: onload()
-    P->>R: new OnePluginRuntime(app, plugin)
-    P->>R: start()
-    R->>R: collect registered definitions
-    R->>S: initialize settings and settings UI
-    R->>D: initialize manager and default database
-    R->>A: create shared ApplicationContext
-    par independent application loads
-        R->>A: create → initialize(context) → start()
-    end
-    R->>R: collect widget definitions
+The current startup sequence is:
+
+```text
+Obsidian onload
+  -> collect registered definitions, defaults, and widget definitions
+  -> create and initialize the settings tab
+  -> read the configured database path
+  -> initialize MarkDB and ensure the default database
+  -> create the shared ApplicationContext
+  -> create, initialize, and start registered applications
+  -> collect widget definitions
 ```
 
-Applications load independently through `Promise.all`. A failure in one application's factory, initialization, or start is recorded, logged, noticed, and cleaned up when possible; other applications continue loading. A failure while preparing shared services aborts startup and invokes runtime cleanup.
+The settings tab is added to Obsidian before it is initialized. Settings are
+loaded and merged before applications receive their context. The configured
+root database path falls back to `OnePlugin/database` when the setting is not a
+usable string.
 
-## Shutdown flow
+Applications are started through `Promise.all`, but each application load
+handles its own failure. If `create`, `initialize`, or `start` fails, the
+runtime attempts to destroy the partially created instance, records the failed
+definition, logs/notices the failure, and allows other applications to start.
 
-On `onunload()`, the plugin asks the runtime to stop. The runtime attempts `destroy()` for every successfully started application, in reverse completion/insertion order, then flushes settings and closes MarkDB. Cleanup failures are logged but do not prevent later application or shared-service cleanup.
+Failure while creating a shared service is different: runtime startup reports
+the failure, runs the shutdown path, and rethrows it to the plugin entry point.
 
-The order is not a dependency contract because applications start independently. Applications must not call another application's private lifecycle or rely on another application's startup or shutdown order.
+## Shutdown
 
-## Contribution constraints
+`onunload` calls `runtime.stop()` without starting a second runtime flow. The
+runtime:
 
-- Keep `src/main.ts` focused on Obsidian lifecycle delegation.
-- Register applications explicitly; do not add directory scanning or UI-created instances.
-- Make `destroy()` safe after partial initialization.
-- Release application-owned listeners, timers, views, and other resources through the owning lifecycle.
-- Keep runtime code browser-compatible for Obsidian desktop and mobile; Node.js belongs in tooling and tests.
+1. destroys successfully running applications in reverse running-map order
+   (the order in which successful parallel loads were recorded);
+2. continues if one application's `destroy()` rejects;
+3. flushes pending settings persistence;
+4. closes MarkDB and its managed databases;
+5. clears runtime-owned application, widget, service, and settings references.
+
+Cleanup is best-effort so one failure does not prevent the remaining
+applications or shared services from being released. Applications should use
+Obsidian's registration helpers for listeners, DOM events, and timers so their
+resources follow this lifecycle. See [Application Lifecycle](../guides/application-lifecycle.md)
+for the contributor-facing contract.
+
+## Boundaries and invariants
+
+- Only definitions in the explicit registry can run. Source files that are not
+  registered are inactive.
+- Applications are independent; the runtime does not promise an application
+  startup order or cross-application private access.
+- Shared services are initialized before application lifecycle methods run.
+- A failed application is not placed in the running map and does not receive a
+  second implicit start.
+- Widget collection currently stores definitions only; it does not render or
+  manage widgets. See [Widgets](widgets.md).
+- Runtime source is browser-compatible and must work on Obsidian desktop and
+  mobile; Node belongs in development tooling, not this path.
+
+For a source-oriented debugging and change workflow, use the [Runtime
+Development Guide](../guides/runtime-development.md).

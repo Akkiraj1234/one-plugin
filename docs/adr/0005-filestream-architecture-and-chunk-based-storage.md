@@ -22,15 +22,15 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
 - [Context](#context)
 - [Decision](#decision)
     - [ADR 0005.001: Storage Format and File Visibility](#adr-0005001-storage-format-and-file-visibility)
-    - [ADR 0005.002: Logical Chunk Capacity](#adr-0005002-logical-chunk-capacity)
-    - [ADR 0005.003: Byte-Based Stream Positions](#adr-0005003-byte-based-stream-positions)
-    - [ADR 0005.004: Unified FileStream Interface](#adr-0005004-unified-filestream-interface)
+    - [ADR 0005.002: Physical Chunk Header](#adr-0005002-physical-chunk-header)
+    - [ADR 0005.003: Logical Chunk Capacity](#adr-0005003-logical-chunk-capacity)
+    - [ADR 0005.004: Byte-Based Stream Positions](#adr-0005004-byte-based-stream-positions)
     - [ADR 0005.005: Logical Chunk Management](#adr-0005005-logical-chunk-management)
     - [ADR 0005.006: Staged Write Operations](#adr-0005006-staged-write-operations)
     - [ADR 0005.007: Write Finalization and Error Handling](#adr-0005007-write-finalization-and-error-handling)
     - [ADR 0005.008: UTF-8 Validation and Read Boundaries](#adr-0005008-utf-8-validation-and-read-boundaries)
     - [ADR 0005.009: Logical Stream End and EOF](#adr-0005009-logical-stream-end-and-eof)
-    - [ADR 0005.010: Index Management](#adr-0005010-index-management)
+    - [ADR 0005.010: FileStream and IndexManager Boundary](#adr-0005010-filestream-and-indexmanager-boundary)
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
 - [Related ADRs](#related-adrs)
@@ -196,19 +196,25 @@ The implementation must distinguish between:
 
 Missing payload bytes inside an existing logical slot are treated as zero-filled bytes according to the current read behavior. This is different from reaching EOF.
 
-### ADR 0005.010: Index Management
+### ADR 0005.010: FileStream and IndexManager Boundary
 
 **V0.1**
 
-Use a dedicated `IndexManager` to manage the persisted physical index.
+FileStream coordinates a dedicated `IndexManager` for the persisted physical
+index. This subsection defines only the integration boundary; the index
+format, update ordering, application indexes, caching, and synchronization
+policy belong to [ADR 0007](./0007-markdb-index-management-and-synchronization-strategy.md).
 
-The index represents the physical storage state and maintains the information required to load and persist the chunk layout.
+`ChunkManager` remains responsible for in-memory logical ordering, while
+`IndexManager` handles the physical index state used to load and persist the
+chunk layout.
 
-ChunkManager remains responsible for in-memory logical ordering, while IndexManager handles persisted index state.
-
-During initialization, FileStream prepares its storage components, performs WAL recovery, and loads the index before making the stream available for normal operations.
-
-During finalization, the updated physical index snapshot is saved after the affected chunk files have been written or removed.
+FileStream initializes these components and loads the physical index before the
+stream is available for normal operations. WAL format and recovery policy are
+owned by [ADR 0006](./0006-markdb-write-ahead-logging-and-recovery-strategy.md)
+and are not decided by this proposed FileStream ADR. Finalization coordinates
+the storage components but does not redefine their individual persistence
+policies.
 
 ### Alternatives Considered
 

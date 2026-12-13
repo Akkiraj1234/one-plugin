@@ -9,7 +9,7 @@ Use `DirtyObject<T>` when an application owns mutable structured state that need
 Create the object with an initial value, then mutate the proxy returned by `get()`:
 
 ```ts
-import { DirtyObject } from '@modules';
+import { DirtyObject } from '@/modules';
 
 const state = new DirtyObject({
 	profile: { name: 'Sam' },

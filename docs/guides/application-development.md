@@ -54,15 +54,10 @@ export class ExampleApplication implements Application {
 }
 ```
 
-Every application implements three methods:
-
-- `initialize(context)` — Receives the shared context and prepares the application.
-- `start()` — Starts the application's functionality.
-- `destroy()` — Cleans up resources owned by the application.
-
-You do not call these methods yourself. The runtime manages them.
-
-Read the [Application lifecycle guide](application-lifecycle.md) to understand when each method is called and how to handle failures and cleanup.
+The complete lifecycle contract and cleanup rules are documented in the
+[Application contracts API](../api/applications.md) and [Application lifecycle
+guide](application-lifecycle.md). You do not call lifecycle methods yourself;
+the runtime manages them.
 
 ## 3. Define application metadata
 
@@ -85,15 +80,6 @@ const example: ApplicationDefinition = {
 
 export default example;
 ```
-
-The definition contains:
-
-| Property           | Purpose                                                       |
-| ------------------ | ------------------------------------------------------------- |
-| `id`               | Unique identifier and settings namespace for the application. |
-| `name`             | Application name.                                             |
-| `default_settings` | Default settings for the application.                         |
-| `create`           | Factory that creates an application instance.                 |
 
 The `id` must be unique. The registry rejects duplicate IDs.
 
@@ -132,26 +118,15 @@ See the relevant documentation:
 - [Application context](application-context.md) — Available context properties and their boundaries.
 - [Settings API reference](../api/settings.md) — Read settings and subscribe to changes.
 - [MarkDB guide](markdb.md) — Create and work with application databases.
-- [Public API reference](../api/README.md) — Shared modules available through `@modules`.
+- [Public API reference](../api/README.md) — Shared modules available through the `src/modules` barrel.
 
 ## 6. Test your application
 
 Add tests for the behaviour you introduce. Also check that your application releases its resources correctly when `destroy()` is called.
 
-Run the project checks:
-
-```bash
-npm run test:plugin
-npm run lint
-npm run build
-```
-
-For UI changes, test the plugin in a dedicated Obsidian test vault:
-
-```bash
-npm run deploy-test
-```
-
-Before submitting your changes, follow the [Contributor workflow](../contributors/workflow.md).
+Run the relevant project checks from the [package scripts reference](../contributors/scripts.md).
+For UI changes, deploy only to a dedicated Obsidian test vault as described in
+[development setup](../contributors/setup.md). Before submitting, follow the
+[Contributor workflow](../contributors/workflow.md).
 
 For a deeper explanation of how applications fit into OnePlugin, see the [Application architecture guide](../architecture/applications.md).

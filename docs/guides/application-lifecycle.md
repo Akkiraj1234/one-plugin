@@ -1,94 +1,58 @@
-<!-- markdownlint-disable MD010 -->
+# Application lifecycle guide
 
-# Application lifecycle
+Implement the three methods in the `Application` contract and let the runtime
+call them. The [Application contracts API](../api/applications.md) owns the
+signatures; this guide focuses on what application code should do at each
+boundary.
 
-OnePlugin manages the lifecycle of every registered application. You implement three methods, and the runtime calls them at the appropriate time.
+## `initialize(context)`
 
-```text
-create() → initialize(context) → start()
-                  │
-                  └── If startup fails: destroy() when possible
-```
+Use initialization to receive the context and prepare application-owned state:
 
-The application interface is defined in [`src/core/types.ts`](../../src/core/types.ts). The runtime implementation is in [`src/core/runtime.ts`](../../src/core/runtime.ts).
+- store the context if later methods need it;
+- create settings containers and register setting listeners;
+- open or prepare required resources;
+- keep cleanup references for every listener, timer, view, or database handle
+  you create.
 
-## Startup
+Shared settings and MarkDB are ready before the runtime calls this method. Do
+not start work that depends on another application's startup.
 
-When Obsidian loads OnePlugin, the runtime performs these steps:
+## `start()`
 
-1. Creates the runtime and starts its initialization.
-2. Collects the registered application definitions.
-3. Initializes the shared settings service.
-4. Initializes MarkDB and ensures the default database is available.
-5. Creates a shared `ApplicationContext`.
-6. Loads the registered applications.
+Start active behavior only after initialization succeeds. Register commands,
+views, observers, and background work through Obsidian's lifecycle-aware APIs
+where possible. If startup rejects, the runtime records the application as
+failed and attempts `destroy()` on the created instance.
 
-For each application, the runtime follows this order:
+## `destroy()`
 
-1. Calls `create()` to create an application instance.
-2. Calls `initialize(context)` to provide shared services and prepare the application.
-3. Calls `start()` to begin the application's functionality.
+Release everything the application owns:
 
-The runtime waits for an application's `initialize()` to finish before calling its `start()`.
+- unsubscribe settings and other listeners;
+- stop timers and background tasks;
+- remove DOM listeners and views;
+- close database handles;
+- clear references that keep resources alive.
 
-Different applications load independently and may start concurrently. One application does not need to wait for another application to finish starting.
+Make cleanup safe after partial initialization. A missing resource should be
+handled as an already-cleaned resource, and one cleanup failure should not stop
+the remaining cleanup work.
 
-An application is considered successfully started only after its `start()` method resolves.
+## Runtime behavior that applications can rely on
 
-See the [Application context guide](application-context.md) to learn what is available through `context`.
+Applications are loaded independently, so do not rely on another application's
+startup or shutdown order. A failure in one application does not prevent other
+registered applications from loading. During unload, the runtime attempts
+cleanup for every successful application and continues after failures.
 
-## Startup failures
-
-A failure in `create()`, `initialize()`, or `start()` does not stop other applications from loading.
-
-When an application fails:
-
-- The runtime logs and reports the error through an Obsidian notice.
-- If an instance was created, the runtime attempts to call its `destroy()` method.
-- Any error during cleanup is logged separately.
-- The failed application is not added to the running application set.
-- Other applications continue loading.
-
-A failure in a shared service, such as settings or MarkDB initialization, is different. It prevents the runtime from creating application contexts and starting applications. The runtime reports the error and attempts to clean up the shared services.
-
-There is currently no public API to inspect failed applications or retry their startup.
-
-## Shutdown
-
-When Obsidian unloads the plugin, `src/main.ts` starts runtime shutdown by calling `stop()`.
-
-The runtime performs the following cleanup:
-
-1. Calls `destroy()` on successfully started applications.
-2. Clears the running application set.
-3. Saves pending settings changes.
-4. Closes MarkDB and its open database state.
-5. Clears widget definitions and shared service references.
-
-Applications are destroyed in reverse insertion order. Since applications start independently, this is effectively reverse startup-completion order. It does not establish a dependency or shutdown-order guarantee between applications.
-
-The runtime continues cleanup even when an application or shared service fails to shut down. Errors are logged separately so that one failure does not prevent the remaining cleanup steps.
-
-## What your application must handle
-
-Your application is responsible for cleaning up everything it creates or registers.
-
-In `destroy()`:
-
-- Unregister Obsidian events, commands, and views.
-- Remove DOM event listeners.
-- Unsubscribe from settings or other change listeners.
-- Stop timers and background tasks.
-- Close open MarkDB database handles.
-- Release references that keep application resources alive.
-
-Make `destroy()` safe to call after partial initialization. For example, an error may occur halfway through `initialize()`, and the runtime may still attempt cleanup.
-
-Avoid depending on another application's startup or shutdown order. The runtime does not currently provide application dependencies, cross-application messaging, widget communication, or a public lifecycle status API.
+The complete orchestration is documented in [Runtime architecture](../architecture/runtime.md).
+For practical runtime debugging or lifecycle changes, use the [Runtime
+Development Guide](runtime-development.md).
 
 ## Related documentation
 
-- [Application development](application-development.md) — Create, register, and test an application.
-- [Application context](application-context.md) — Understand the services provided to applications.
-- [Runtime architecture](../architecture/runtime.md) — Read about the internal runtime design.
-- [`src/core/types.ts`](../../src/core/types.ts) — View the application and context interfaces.
+- [Application development](application-development.md) — create and register an application.
+- [Application context](application-context.md) — use the capabilities received during initialization.
+- [Application contracts API](../api/applications.md) — exact interfaces and status of widget definitions.
+- [Application architecture](../architecture/applications.md) — ownership and registration design.

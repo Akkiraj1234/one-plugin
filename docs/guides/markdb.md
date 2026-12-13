@@ -1,21 +1,32 @@
 # MarkDB guide
 
-Use the `markdb` capability from the application context:
+Use the `markdb` capability from the application context. The API reference
+owns the complete method, return-value, and error contract; this page shows a
+normal application workflow.
 
 ```ts
 const database = await context.markdb.create('focus-notes');
-await database.write('First note');
-await database.insert(0, 'Today: ');
-await database.flush();
-await context.markdb.close(database);
+
+try {
+	await database.write('First note');
+	await database.insert(0, 'Today: ');
+	await database.flush();
+} finally {
+	await context.markdb.close(database);
+}
 ```
 
-The manager methods are `open(name)`, `create(name, type?)`, `close(databaseOrName)`, and `delete(databaseOrName)`. The supported type is `text`. Names may contain only letters, numbers, `_`, and `-`.
+Use stable names containing only letters, numbers, `_`, and `-`. MarkDB uses
+UTF-8 byte offsets for range operations, so do not calculate offsets as if every
+JavaScript character were one byte.
 
-Database handles support `read(start?, length?)`, `write(value)`, `replace(start, length, value)`, `insert(offset, value)`, `delete(offset, length)`, `onChange(listener)`, and `flush()`.
+Call `flush()` when the caller must wait for persistence. `close()` flushes an
+open handle before releasing it. `delete()` removes the database and its
+stored files; use it only when that destructive operation is intended.
 
-Offsets and lengths are UTF-8 bytes. A range cannot split a multi-byte character. Mutations are pending in memory until the shared save schedule runs; call `flush()` when the operation must await persistence. `close()` flushes before releasing a handle. `delete()` removes the database and its stored files, so treat it as destructive.
+Keep `onChange()` listeners small and unsubscribe them when the owning
+application is destroyed. Do not access `MarkDb`, `FileStream`, `IndexManager`,
+WAL state, or other storage internals from application code.
 
-Keep change listeners small and non-throwing: listeners run synchronously during mutation, and a thrown error propagates to the mutation caller.
-
-Do not access `MarkDb`, `FileStream`, `IndexManager`, WAL state, `pendingValue`, or other manager/handle internals from application code. See the [API reference](../api/markdb.md).
+For the full handle and error contract, read the [MarkDB API reference](../api/markdb.md).
+For ownership and persistence design, read [MarkDB architecture](../architecture/markdb.md).

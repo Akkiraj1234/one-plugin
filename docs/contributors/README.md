@@ -1,11 +1,30 @@
 # Contributor documentation
 
-Use these pages according to the work you are doing. Each page owns a different part of the contributor experience, so start here and follow links instead of repeating instructions in another guide.
+Use this index as the contributor path. Each page owns a different part of the
+workflow, so follow its links instead of repeating instructions in another
+guide.
 
-- [Overview](overview.md) — understand what OnePlugin is and how its applications fit together.
-- [Setup](setup.md) — install dependencies, create a dedicated test vault, and configure local deployment.
-- [Workflow](workflow.md) — choose the right development path, checks, and pull-request content.
-- [Scripts](scripts.md) — look up package commands, their effects, and release warnings.
-- [Roadmap and changelog](roadmap.md) — maintain planning tasks and transfer completed work to the changelog.
+## Recommended path
 
-The root [contributing guide](../../CONTRIBUTING.md) contains project-wide contribution expectations. Read the [architecture overview](../architecture/README.md) before making structural changes.
+1. [Overview](overview.md) — understand the project and current runtime status.
+2. [Setup](setup.md) — install dependencies and configure a dedicated test vault.
+3. [Workflow](workflow.md) — choose the change path and review expectations.
+4. [Scripts](scripts.md) — look up command effects before running them.
+
+Use [Roadmap and changelog](roadmap.md) only when planning work or transferring
+completed roadmap tasks.
+
+## Choose by task
+
+| Task | Read |
+| --- | --- |
+| Understand the project | [Overview](overview.md) |
+| Install or deploy locally | [Setup](setup.md) |
+| Change runtime, an application, or tooling | [Workflow](workflow.md), then the relevant [guide](../guides/README.md) |
+| Run a command | [Scripts](scripts.md) |
+| Change a design boundary | [Architecture](../architecture/README.md) and [ADRs](../adr/README.md) |
+| Move completed planning work to the changelog | [Roadmap and changelog](roadmap.md) |
+
+The root [contributing guide](../../CONTRIBUTING.md) contains project-wide
+expectations. Read the [architecture overview](../architecture/README.md)
+before making structural changes.
