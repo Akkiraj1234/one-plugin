@@ -19,6 +19,7 @@ This document outlines the planned development and release milestones for One-Pl
 - [ ] Update shutdown documentation to distinguish guaranteed cleanup from best-effort settings and MarkDB persistence behavior.
 - [ ] Separate MarkDB database management, persistence, WAL, metadata, and storage operations into clearer responsibility boundaries.
 - [ ] Implement the `getSettingDefinitions` method for [dual support](<https://docs.obsidian.md/Plugins/User+interface/Settings#Legacy+imperative+display()+approach>)
+- [ ] implement the api for filestream to add a sepcific text at the end or at the begining of content.
 - [x] fix Css global build and shadow build according to ADR 0002.
 - [x] Update the DirtyObject `onChange` definition for compatibility (`dffaf07`).
 - [x] Add nested property-path tracking to DirtyObject and update its documentation (`514f413`).

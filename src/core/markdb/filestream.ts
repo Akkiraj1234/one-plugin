@@ -437,6 +437,20 @@ export class FileStream {
 		});
 	}
 
+	async writeBytes(position: StreamPosition, data: Uint8Array, shift: boolean = false): Promise<void> {
+		if (!Number.isSafeInteger(length) || length < 0) {
+			throw MarkDbError.invalidArgument("Invalid byte read length.");
+		}
+		await this.initialize();
+	}
+
+	async writeString(position: StreamPosition, data: string, shift: boolean = false): Promise<void> {
+		if (!Number.isSafeInteger(length) || length < 0) {
+			throw MarkDbError.invalidArgument("Invalid byte read length.");
+		}
+		await this.initialize();
+	}
+
 	/**
 	 * Reads a logical byte range across physical chunks.
 	 *
@@ -857,41 +871,6 @@ export class FileStream {
 
 
 
-
-
-
-
-
-	// /**
-	//  * Writes UTF-8 data at the specified global logical byte offset.
-	//  *
-	//  * Resolves the target chunks, splits the data at chunk boundaries,
-	//  * and writes the corresponding byte ranges to physical chunk files.
-	//  *
-	//  * The operation does not interpret or modify database records.
-	//  *
-	//  * @param offset - Global logical byte offset where writing begins.
-	//  * @param data - String content to encode as UTF-8 and write.
-	//  * @returns A promise that resolves when the write operation completes.
-	//  *
-	//  * @throws {MarkDbError} If the offset or data is invalid.
-	//  * @throws {MarkDbError} If a target chunk cannot be accessed or written.
-	//  */
-	// async write(data: string): Promise<void>;
-	// async write(offset: StreamPosition, data: string): Promise<void>;
-	// async write(offsetOrData: StreamPosition | string, value?: string): Promise<void> {
-	// 	await this.initialize();
-	// 	const replace = typeof offsetOrData === "string";
-	// 	const offset = replace ? 0 : offsetOrData;
-	// 	const data = replace ? offsetOrData : value;
-	// 	if (typeof data !== "string") throw MarkDbError.invalidArgument("Data must be a string.");
-
-	// 	await this.mutex.runExclusive(async () => {
-	// 		if (replace) await this.replaceAll(encoder.encode(data));
-	// 		else await this.overwrite(offset, encoder.encode(data));
-	// 	});
-	// 	await this.flush();
-	// }
 
 	// async shiftWrite(offset: StreamPosition, data: string): Promise<void> {
 	// 	await this.initialize();
