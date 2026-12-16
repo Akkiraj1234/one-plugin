@@ -442,6 +442,10 @@ export class FileStream {
 			throw MarkDbError.invalidArgument("Invalid byte read length.");
 		}
 		await this.initialize();
+
+		return this.mutex.runExclusive(async () => {
+
+		})
 	}
 
 	async writeString(position: StreamPosition, data: string, shift: boolean = false): Promise<void> {
@@ -449,6 +453,10 @@ export class FileStream {
 			throw MarkDbError.invalidArgument("Invalid byte read length.");
 		}
 		await this.initialize();
+
+		return this.mutex.runExclusive(async () => {
+
+		})
 	}
 
 	/**
