@@ -9,16 +9,16 @@ import {
     addToChangelog,
     getCompletedItems,
     updateChangelog,
-} from '../../update-changlog.mjs';
+} from '../../scripts/update-changlog.mjs';
 
-const SCRIPT_PATH = fileURLToPath(new URL('../../update-changlog.mjs', import.meta.url));
+const SCRIPT_PATH = fileURLToPath(new URL('../../scripts/update-changlog.mjs', import.meta.url));
 
 /** Creates an isolated project directory and removes it after the test. */
 async function createProject(context, { version = '1.2.3', roadmap, changelog } = {}) {
     const root = await mkdtemp(path.join(os.tmpdir(), 'oneplugin-changelog-test-'));
     context.after(() => rm(root, { recursive: true, force: true }));
     await writeFile(path.join(root, 'package.json'), JSON.stringify({ version }), 'utf8');
-    if (roadmap !== undefined) await writeFile(path.join(root, 'roadmap.md'), roadmap, 'utf8');
+    if (roadmap !== undefined) await writeFile(path.join(root, 'ROADMAP.md'), roadmap, 'utf8');
     if (changelog !== undefined) await writeFile(path.join(root, 'changelog.md'), changelog, 'utf8');
     return root;
 }
@@ -164,7 +164,7 @@ test('updateChangelog creates a missing changelog and removes completed roadmap 
     assert.equal(await updateChangelog({ root, log: (message) => logs.push(message) }), 0);
     assert.equal(await readFile(path.join(root, 'changelog.md'), 'utf8'),
         '# Changelog\n\n## 1.2.3\n\n### Improvements\n- Ship feature\n');
-    assert.equal(await readFile(path.join(root, 'roadmap.md'), 'utf8'),
+    assert.equal(await readFile(path.join(root, 'ROADMAP.md'), 'utf8'),
         '# Roadmap\n## Improvements\n- [ ] Later\n');
     assert.deepEqual(logs, ['Moved 1 completed roadmap item(s) to changelog v1.2.3.']);
 });
@@ -179,7 +179,7 @@ test('updateChangelog records Future Improvements as plain changes', async conte
     const changelog = await readFile(path.join(root, 'changelog.md'), 'utf8');
     assert.match(changelog, /## 1\.2\.3\n\n- Improve release automation/);
     assert.doesNotMatch(changelog, /### Future Improvements/);
-    assert.equal(await readFile(path.join(root, 'roadmap.md'), 'utf8'), '# Roadmap\n### Future Improvements\n');
+    assert.equal(await readFile(path.join(root, 'ROADMAP.md'), 'utf8'), '# Roadmap\n### Future Improvements\n');
 });
 
 test('updateChangelog does not write files or create a changelog when there are no completed items', async context => {
@@ -188,7 +188,7 @@ test('updateChangelog does not write files or create a changelog when there are 
     const logs = [];
 
     assert.equal(await updateChangelog({ root, log: (message) => logs.push(message) }), 0);
-    assert.equal(await readFile(path.join(root, 'roadmap.md'), 'utf8'), roadmap);
+    assert.equal(await readFile(path.join(root, 'ROADMAP.md'), 'utf8'), roadmap);
     await assert.rejects(readFile(path.join(root, 'changelog.md'), 'utf8'), { code: 'ENOENT' });
     assert.deepEqual(logs, ['No completed roadmap items found. Nothing to update.']);
 });
@@ -206,9 +206,9 @@ test('updateChangelog reports missing inputs and malformed package JSON without 
     assert.match(errors[1], /Unexpected end|JSON/);
 
     await writeFile(path.join(root, 'package.json'), JSON.stringify({ version: '1.2.3' }), 'utf8');
-    await rm(path.join(root, 'roadmap.md'));
+    await rm(path.join(root, 'ROADMAP.md'));
     assert.equal(await updateChangelog({ root, error: (message) => errors.push(message) }), 1);
-    assert.match(errors[2], /roadmap\.md/);
+    assert.match(errors[2], /ROADMAP\.md/);
     await assert.rejects(readFile(path.join(root, 'changelog.md'), 'utf8'), { code: 'ENOENT' });
 });
 
@@ -226,7 +226,7 @@ test('updateChangelog reports changelog read errors other than a missing file', 
 
     assert.equal(await updateChangelog({ root, read, error: (message) => errors.push(message) }), 1);
     assert.match(errors[0], /permission denied/);
-    assert.equal(await readFile(path.join(root, 'roadmap.md'), 'utf8'), '- [x] Task\n');
+    assert.equal(await readFile(path.join(root, 'ROADMAP.md'), 'utf8'), '- [x] Task\n');
 });
 
 test('updateChangelog rejects null, missing, non-string, blank, or multiline versions', async (context) => {
@@ -248,7 +248,7 @@ test('updateChangelog reports write failures and can safely retry after a partia
         roadmap: '# Roadmap\n- [x] Retry-safe item\n',
         changelog: '# Changelog\n',
     });
-    const roadmapPath = path.join(root, 'roadmap.md');
+    const roadmapPath = path.join(root, 'ROADMAP.md');
     const actualWrite = writeFile;
     const errors = [];
     let failRoadmapWrite = true;

@@ -16,7 +16,7 @@ Bring your hobbies, activities, plans, and everyday tools together in one connec
   </p>
 
   <p>
-    <a href="docs/user/README.md">Documentation</a>
+    <a href="docs/README.md">Documentation</a>
     ·
     <a href="CONTRIBUTING.md">Contributing</a>
     ·
@@ -34,33 +34,29 @@ Bring your hobbies, activities, plans, and everyday tools together in one connec
 
 ## ✨ What is OnePlugin?
 
-OnePlugin brings hobby management, activity planning, and useful widgets into [Obsidian](https://obsidian.md/).
+OnePlugin is an Obsidian plugin project for hosting independent applications
+and shared services in one workspace. It is actively developing its runtime
+foundation. Read the [contributor overview](docs/contributors/overview.md) for
+the project goals, organization, and current implementation status.
 
-## 🚀 Features
+## 📖 Documentation
 
-- **Hobbies:** Organise interests and track activities.
-- **Planning:** Plan routines and follow progress.
-- **New tab:** Create a personal workspace with configurable widgets.
-- **GitHub:** See your public activity in Obsidian.
+Use the [documentation index](docs/README.md) to choose the right level of
+detail:
 
-> OnePlugin is actively in development. Features, interfaces, and internal APIs are evolving, and some functionality may be incomplete or subject to change.
-
-## 📖 Get Started
-
-Start with the [User Guide](docs/user/README.md), or see the [Development Guide](docs/dev/DEVELOPMENT.md) and [Contributing Guide](CONTRIBUTING.md).
+- [Users](docs/users/README.md) — user-facing product documentation.
+- [Contributors](docs/contributors/README.md) — setup, workflow, scripts, and planning.
+- [Guides](docs/guides/README.md) — task-oriented development instructions.
+- [API reference](docs/api/README.md) — public contracts and exact behavior.
+- [Architecture](docs/architecture/README.md) — current system structure and ownership.
+- [ADRs](docs/adr/README.md) — design decisions and their rationale.
 
 ## 🛠️ Development
 
-Requires Node.js, npm, and a dedicated Obsidian test vault.
-
-```bash
-git clone https://github.com/Akkiraj1234/one-plugin.git
-cd one-plugin
-npm install
-npm run deploy-test
-```
-
-Set the test vault path in your local `workflow.json` first. See the [Development Guide](docs/dev/DEVELOPMENT.md) for setup details.
+Development requires Node.js, npm, and a dedicated Obsidian test vault. Start
+with [development setup](docs/contributors/setup.md), then follow the
+[contributor workflow](docs/contributors/workflow.md). Read
+[CONTRIBUTING.md](CONTRIBUTING.md) for project-wide expectations.
 
 ## 🤝 Contributing
 

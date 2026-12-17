@@ -1,55 +1,29 @@
 # Contributing to OnePlugin
 
-Contributions should be focused, tested, and consistent with the existing Obsidian plugin architecture.
+Thank you for contributing. This page defines the project-wide expectations;
+the detailed contributor workflow lives in
+[`docs/contributors/README.md`](docs/contributors/README.md).
 
-## Before changing code
+## Start here
 
-- Check existing issues and discuss substantial features or behavior changes before implementation.
-- Work on a topic branch rather than directly on `main`.
-- Read [the architecture overview](ARCHITECTURE.md) and [development setup](docs/dev/DEVELOPMENT.md).
+1. Read the [contributor documentation index](docs/contributors/README.md).
+2. Follow [development setup](docs/contributors/setup.md).
+3. Choose the relevant [contribution workflow](docs/contributors/workflow.md).
+4. Read the [architecture index](docs/architecture/README.md) and relevant
+   [ADRs](docs/adr/README.md) before changing structure or behavior.
 
-## Make the change
+## Project expectations
 
-- Follow the existing ownership boundaries: shared behavior belongs in `src/core/`, and user-facing features belong in `src/widgets/`.
-- Keep application code browser-compatible. Node.js modules belong in development and build tooling, not plugin runtime code.
-- Reuse local patterns and dependencies; validate inputs and handle asynchronous failures.
-- Keep command IDs and persisted settings keys stable after release. Document API or data-format changes and their compatibility impact.
-- Add or update tests under `tests/`. Use existing test conventions and keep filesystem tests isolated in temporary directories.
-- Update the relevant guide under `docs/` when behavior, setup, or workflow changes.
+- Keep changes focused and preserve existing runtime boundaries and compatibility.
+- Add tests for behaviour changes and update relevant documentation.
+- Keep plugin code browser-compatible; use Node.js only in development and build tooling.
+- Test with a dedicated vault, never a personal vault.
+- Do not commit `workflow.json` or generated `build/` output.
+- Follow the [contribution workflow](docs/contributors/workflow.md) for checks, reviews, and pull requests.
+- Refer to the [package script reference](docs/contributors/scripts.md) for command details.
 
-For example, after changing a MarkDB parser, add a focused test under `tests/markdb/`, then run:
+**Releases:** Do not run version or release commands during normal development. They can modify files, create commits and tags, and push to the remote. Read the [release instructions](docs/contributors/scripts.md#versioning-and-releases) before using them.
 
-```sh
-npm run test:markdb
-npm run lint
-```
+## License
 
-For a UI change, also build and deploy to a dedicated test vault:
-
-```sh
-npm run deploy-test
-```
-
-See [the package script reference](docs/dev/SCRIPTS.md) for all commands and their effects. Never test in a personal vault or commit `workflow.json`.
-
-## Code and documentation style
-
-- Use meaningful names and focused functions; follow the surrounding file's formatting.
-- Document non-obvious public APIs and important behavior with JSDoc or nearby documentation.
-- Keep user-facing text concise and consistent with Obsidian conventions.
-- Do not commit generated files from `build/` or local configuration unless a task explicitly requires them.
-- Record consequential architectural decisions in `docs/adr/`.
-
-## Pull requests
-
-Before opening a Pull Request:
-
-1. Run the relevant tests, `npm run lint`, and `npm run build`.
-2. Test UI changes in a dedicated Obsidian vault, on desktop and mobile when practical.
-3. Review the diff and remove unrelated changes or local configuration.
-4. Describe what changed, why it changed, how it was tested, and link the related issue.
-5. Include screenshots for visible UI changes.
-
-Do not run release or version commands as part of routine development. The release command can commit, tag, and push; see its warning in [the script reference](docs/dev/SCRIPTS.md).
-
-Contributions are distributed under the terms in [LICENSE](LICENSE).
+Contributions are distributed under the [GPL-3.0 license](LICENSE).
