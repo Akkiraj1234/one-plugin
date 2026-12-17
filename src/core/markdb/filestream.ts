@@ -14,8 +14,8 @@ import { lru } from "tiny-lru";
 const CHUNK_SIZE = 65_536;
 const DEFAULT_READ_SIZE = CHUNK_SIZE;
 const DEFAULT_READ_CHARACTERS = DEFAULT_READ_SIZE;
-const CONTINUATION_MARKER = new Uint8Array([
-	0xEF, 0xB7, 0x90, 0x63
+const CHUNK_LINK_MARKER = new Uint8Array([
+	0xEF, 0xB7, 0x90, 0x6C
 ]);
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -84,22 +84,22 @@ export interface IncompleteUtf8Sequence {
 
 
 /**
- * Checks whether the bytes at the specified offset represent the continuation marker.
+ * Checks whether the bytes at the specified offset represent a chunk link marker.
  *
- * The marker is a reserved 4-byte UTF-8 sequence (`EF B7 90 63`), representing
- * `\uFDD0c`. It indicates that the current chunk's logical data continues
- * in the next physical chunk.
+ * The marker is a reserved 4-byte UTF-8 sequence (`EF B7 90 6C`),
+ * representing `\uFDD0l`. It indicates that the current chunk's
+ * logical data continues at another physical storage location.
  *
  * @param data - The byte array containing the potential marker.
  * @param offset - The byte offset at which to check for the marker.
- * @returns `true` if the continuation marker is present; otherwise, `false`.
+ * @returns `true` if the link marker is present; otherwise, `false`.
  */
-function isContinuationMarker(data: Uint8Array, offset: number): boolean {
+function isLinkMarker(data: Uint8Array, offset: number): boolean {
 	return (
 		data[offset] === 0xEF &&
 		data[offset + 1] === 0xB7 &&
 		data[offset + 2] === 0x90 &&
-		data[offset + 3] === 0x63
+		data[offset + 3] === 0x6C
 	);
 }
 
