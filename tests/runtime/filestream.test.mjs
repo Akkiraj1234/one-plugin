@@ -38,6 +38,8 @@ const { MarkdbVersion } = await jiti.import(
 );
 
 const CHUNK_SIZE = 65_536;
+const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x6c]);
+const EMPTY_SPACE_MARKER = 0x20;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -159,6 +161,14 @@ function concatBytes(...arrays) {
     }
 
     return result;
+}
+
+function linkedPayload(data, trailingSpaceCount = 8) {
+    return concatBytes(
+        data,
+        CHUNK_LINK_MARKER,
+        new Uint8Array(trailingSpaceCount).fill(EMPTY_SPACE_MARKER),
+    );
 }
 
 function createChunkFile(payload, options = {}) {
@@ -659,9 +669,12 @@ test("readRawBytesLocked reads bytes from the beginning", async () => {
         { id: "0001", payload: encoder.encode("hello") },
     ]);
 
-    const result = await internal(stream).readRawBytesLocked(0, 5);
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 0 },
+        5,
+    );
 
-    assert.equal(decoder.decode(result), "hello");
+    assert.equal(decoder.decode(result.bytes), "hello");
 });
 
 test("readRawBytesLocked reads from a middle offset", async () => {
@@ -669,9 +682,12 @@ test("readRawBytesLocked reads from a middle offset", async () => {
         { id: "0001", payload: encoder.encode("hello") },
     ]);
 
-    const result = await internal(stream).readRawBytesLocked(1, 3);
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 1 },
+        3,
+    );
 
-    assert.equal(decoder.decode(result), "ell");
+    assert.equal(decoder.decode(result.bytes), "ell");
 });
 
 test("readRawBytesLocked returns an empty array for zero length", async () => {
@@ -679,9 +695,13 @@ test("readRawBytesLocked returns an empty array for zero length", async () => {
         { id: "0001", payload: encoder.encode("hello") },
     ]);
 
-    const result = await internal(stream).readRawBytesLocked(0, 0);
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 0 },
+        0,
+    );
 
-    assert.deepEqual(result, new Uint8Array());
+    assert.deepEqual(result.bytes, new Uint8Array());
+    assert.deepEqual(result.cursor, { chunkId: "0001", offset: 0 });
 });
 
 test("readRawBytesLocked returns zero-filled bytes for unused chunk space", async () => {
@@ -689,9 +709,12 @@ test("readRawBytesLocked returns zero-filled bytes for unused chunk space", asyn
         { id: "0001", payload: encoder.encode("A") },
     ]);
 
-    const result = await internal(stream).readRawBytesLocked(0, 4);
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 0 },
+        4,
+    );
 
-    assert.deepEqual(result, new Uint8Array([0x41, 0, 0, 0]));
+    assert.deepEqual(result.bytes, new Uint8Array([0x41, 0, 0, 0]));
 });
 
 test("readRawBytesLocked reads across chunk boundaries", async () => {
@@ -704,11 +727,12 @@ test("readRawBytesLocked reads across chunk boundaries", async () => {
     ]);
 
     const result = await internal(stream).readRawBytesLocked(
-        CHUNK_SIZE - 2,
+        { chunkId: "0001", offset: CHUNK_SIZE - 2 },
         4,
     );
 
-    assert.deepEqual(result, new Uint8Array([0x41, 0x41, 0x42, 0x42]));
+    assert.deepEqual(result.bytes, new Uint8Array([0x41, 0x41, 0x42, 0x42]));
+    assert.deepEqual(result.cursor, { chunkId: "0002", offset: 2 });
 });
 
 test("readRawBytesLocked reads across three chunks", async () => {
@@ -721,11 +745,100 @@ test("readRawBytesLocked reads across three chunks", async () => {
     const { stream } = await createInitializedStream(chunks);
 
     const result = await internal(stream).readRawBytesLocked(
-        CHUNK_SIZE - 1,
+        { chunkId: "0001", offset: CHUNK_SIZE - 1 },
         3,
     );
 
-    assert.deepEqual(result, new Uint8Array([0x41, 0x42, 0x42]));
+    assert.deepEqual(result.bytes, new Uint8Array([0x41, 0x42, 0x42]));
+    assert.deepEqual(result.cursor, { chunkId: "0002", offset: 2 });
+});
+
+test("readRawBytesLocked follows a link marker before physical EOF", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(encoder.encode("left")) },
+        { id: "0002", payload: encoder.encode("right") },
+    ]);
+
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 0 },
+        9,
+    );
+
+    assert.equal(decoder.decode(result.bytes), "leftright");
+    assert.deepEqual(result.cursor, { chunkId: "0002", offset: 5 });
+});
+
+test("readRawBytesLocked follows multiple linked chunks", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(encoder.encode("A")) },
+        { id: "0002", payload: linkedPayload(encoder.encode("B")) },
+        { id: "0003", payload: encoder.encode("C") },
+    ]);
+
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: 0 },
+        3,
+    );
+
+    assert.equal(decoder.decode(result.bytes), "ABC");
+    assert.deepEqual(result.cursor, { chunkId: "0003", offset: 1 });
+});
+
+test("readRawBytesLocked rejects a link marker without a following chunk", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(encoder.encode("only")) },
+    ]);
+
+    await rejectsWithCode(
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0001", offset: 0 },
+            5,
+        ),
+        "CORRUPTED_DATA",
+    );
+});
+
+test("readRawBytesLocked rejects data after a link marker", async () => {
+    const payload = concatBytes(
+        encoder.encode("left"),
+        CHUNK_LINK_MARKER,
+        new Uint8Array([EMPTY_SPACE_MARKER, 0x58]),
+    );
+
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload },
+        { id: "0002", payload: encoder.encode("right") },
+    ]);
+
+    await rejectsWithCode(
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0001", offset: 0 },
+            1,
+        ),
+        "CORRUPTED_DATA",
+    );
+});
+
+test("readRawBytesLocked rejects multiple link markers in one chunk", async () => {
+    const payload = concatBytes(
+        encoder.encode("left"),
+        CHUNK_LINK_MARKER,
+        new Uint8Array([EMPTY_SPACE_MARKER]),
+        CHUNK_LINK_MARKER,
+    );
+
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload },
+        { id: "0002", payload: encoder.encode("right") },
+    ]);
+
+    await rejectsWithCode(
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0001", offset: 0 },
+            1,
+        ),
+        "CORRUPTED_DATA",
+    );
 });
 
 test("readRawBytesLocked detects a chunk deleted after initialization", async () => {
@@ -744,7 +857,10 @@ test("readRawBytesLocked detects a chunk deleted after initialization", async ()
     adapter.files.delete("db/chunks/0002.md");
 
     await rejectsWithCode(
-        internal(stream).readRawBytesLocked(CHUNK_SIZE, 1),
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0002", offset: 0 },
+            1,
+        ),
         "CORRUPTED_DATA",
     );
 });
@@ -765,7 +881,10 @@ test.skip("readRawBytesLocked detects a chunk deleted before initialization", as
     await stream.initialize();
 
     await rejectsWithCode(
-        internal(stream).readRawBytesLocked(CHUNK_SIZE, 1),
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0002", offset: 0 },
+            1,
+        ),
         "CORRUPTED_DATA",
     );
 });
@@ -788,22 +907,49 @@ test("readRawBytesLocked rejects negative offsets and lengths", async (t) => {
 
     for (const [offset, length] of cases) {
         await t.test(`${offset}, ${length}`, async () => {
+            const cursor = {
+                chunkId: "0001",
+                offset,
+            };
             await rejectsWithCode(
-                internal(stream).readRawBytesLocked(offset, length),
+                internal(stream).readRawBytesLocked(cursor, length),
                 "INVALID_ARGUMENT",
             );
         });
     }
 });
 
-test("readRawBytesLocked rejects a range extending beyond logical EOF", async () => {
+test("readRawBytesLocked rejects malformed physical cursors", async (t) => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: encoder.encode("hello") },
+    ]);
+
+    for (const cursor of [
+        null,
+        {},
+        { chunkId: "missing", offset: 0 },
+        { chunkId: "0001", offset: "0" },
+    ]) {
+        await t.test(JSON.stringify(cursor), async () => {
+            await rejectsWithCode(
+                internal(stream).readRawBytesLocked(cursor, 1),
+                "INVALID_ARGUMENT",
+            );
+        });
+    }
+});
+
+test("readRawBytesLocked rejects a range extending beyond the chunk sequence", async () => {
     const { stream } = await createInitializedStream([
         { id: "0001", payload: encoder.encode("hello") },
     ]);
 
     await rejectsWithCode(
-        internal(stream).readRawBytesLocked(CHUNK_SIZE - 1, 2),
-        "INVALID_ARGUMENT",
+        internal(stream).readRawBytesLocked(
+            { chunkId: "0001", offset: CHUNK_SIZE - 1 },
+            2,
+        ),
+        "CORRUPTED_DATA",
     );
 });
 
@@ -963,6 +1109,62 @@ test("readBytes accepts a ChunkIndex position", async () => {
     assert.equal(decoder.decode(result.bytes), "B");
 });
 
+test("readBytes returns application bytes across a linked chunk", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(encoder.encode("left")) },
+        { id: "0002", payload: encoder.encode("right") },
+    ]);
+
+    const result = await stream.readBytes(0, 9);
+
+    assert.equal(decoder.decode(result.bytes), "leftright");
+    assert.equal(result.continuation, null);
+});
+
+test("readBytes resolves a local position at a link marker", async () => {
+    const first = encoder.encode("left");
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(first) },
+        { id: "0002", payload: encoder.encode("right") },
+    ]);
+
+    const result = await stream.readBytes(
+        { chunkId: "0001", offset: first.byteLength },
+        5,
+    );
+
+    assert.equal(decoder.decode(result.bytes), "right");
+    assert.equal(result.continuation, null);
+});
+
+test("readBytes completes UTF-8 across a link marker", async () => {
+    const emoji = encoder.encode("😀");
+    const { stream } = await createInitializedStream([
+        {
+            id: "0001",
+            payload: linkedPayload(emoji.subarray(0, 2)),
+        },
+        { id: "0002", payload: emoji.subarray(2) },
+    ]);
+
+    const result = await stream.readBytes(0, emoji.byteLength);
+
+    assert.deepEqual([...result.bytes], [...emoji]);
+    assert.equal(result.continuation, null);
+});
+
+test("readBytes preserves NUL bytes as application data", async () => {
+    const payload = new Uint8Array([0x41, 0x00, 0x42]);
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload },
+    ]);
+
+    const result = await stream.readBytes(0, payload.byteLength);
+
+    assert.deepEqual(result.bytes, payload);
+    assert.equal(result.continuation, null);
+});
+
 test("readBytes rejects negative and fractional lengths", async (t) => {
     const { stream } = await createInitializedStream([
         { id: "0001", payload: encoder.encode("A") },
@@ -1007,7 +1209,7 @@ test("getContinuationLocked fetches continuation bytes from the next chunk", asy
     ]);
 
     const result = await internal(stream).getContinuationLocked(
-        CHUNK_SIZE,
+        { chunkId: "0002", offset: 0 },
         {
             missingLength: 2,
             prefix: emoji.subarray(0, 2),
@@ -1016,9 +1218,10 @@ test("getContinuationLocked fetches continuation bytes from the next chunk", asy
         CHUNK_SIZE * 2,
     );
 
-    assert.deepEqual(result.bytes, emoji.subarray(2));
-    assert.equal(result.length, 2);
-    assert.equal(result.remove_length, 2);
+    assert.deepEqual(result.continuation.bytes, emoji.subarray(2));
+    assert.equal(result.continuation.length, 2);
+    assert.equal(result.continuation.remove_length, 2);
+    assert.deepEqual(result.cursor, { chunkId: "0002", offset: 2 });
 });
 
 test("getContinuationLocked rejects a sequence extending beyond EOF", async () => {
@@ -1028,7 +1231,7 @@ test("getContinuationLocked rejects a sequence extending beyond EOF", async () =
 
     await rejectsWithCode(
         internal(stream).getContinuationLocked(
-            CHUNK_SIZE,
+            { chunkId: "0001", offset: CHUNK_SIZE },
             {
                 missingLength: 1,
                 prefix: new Uint8Array([0xf0]),
@@ -1054,7 +1257,7 @@ test("getContinuationLocked rejects invalid continuation bytes", async () => {
 
     await rejectsWithCode(
         internal(stream).getContinuationLocked(
-            CHUNK_SIZE,
+            { chunkId: "0002", offset: 0 },
             {
                 missingLength: 3,
                 prefix: new Uint8Array([0xf0]),
@@ -1095,6 +1298,16 @@ test("readString reads mixed UTF-8 character widths", async () => {
     ]);
 
     assert.equal(await stream.readString(0, 5), text);
+});
+
+test("readString follows linked chunks and skips storage markers", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: linkedPayload(encoder.encode("one")) },
+        { id: "0002", payload: linkedPayload(encoder.encode("two")) },
+        { id: "0003", payload: encoder.encode("three") },
+    ]);
+
+    assert.equal(await stream.readString(0, 11), "onetwothree");
 });
 
 test("readString reads requested characters across multiple batches", async () => {

@@ -52,8 +52,6 @@ These requirements led to MarkDB's own storage format, built around UTF-8 data, 
 
 ### ADR 0005.001: Storage Format and File Visibility
 
-**V0.1**
-
 Storage metadata and index files must use the `.md` extension.
 
 The reasons for this decision are:
@@ -66,8 +64,6 @@ The reasons for this decision are:
 Physical chunk files contain a versioned header followed by their raw payload. The header is managed by `FileStream`.
 
 ### ADR 0005.002: Physical Chunk Header
-
-**V0.1**
 
 Each physical chunk file starts with a versioned header followed by its raw payload.
 
@@ -82,8 +78,6 @@ The physical file size must match the actual file size, and the payload must not
 
 ### ADR 0005.003: Logical Chunk Capacity
 
-**V0.1**
-
 Each physical chunk has a fixed maximum size of 65,536 bytes (64 KiB), including both its header and payload.
 
 The logical payload starts immediately after the header. Header bytes are excluded from logical stream positions and indexing.
@@ -91,8 +85,6 @@ The logical payload starts immediately after the header. Header bytes are exclud
 A fixed chunk size keeps memory usage low and reduces the amount of data that needs to be read or written at once, making stream operations faster and more predictable.
 
 ### ADR 0005.004: Byte-Based Stream Positions
-
-**V0.1**
 
 All stream positions, lengths, and storage calculations use UTF-8 byte offsets rather than JavaScript string lengths or character counts.
 
@@ -102,8 +94,6 @@ FileStream supports two position representations:
 - **ChunkIndex:** A chunk identifier and a local byte offset within that chunk.
 
 ### ADR 0005.005: Logical Chunk Management
-
-**V0.1**
 
 Use a dedicated `ChunkManager` to maintain the logical ordering of chunks.
 
@@ -117,8 +107,6 @@ The goal is to keep chunk management simple, lightweight, and scalable as the lo
 
 ### ADR 0005.006: Staged Write Operations
 
-**V0.1**
-
 Write operations modify pending stream state before publishing changes to physical storage.
 
 Operations such as `write()`, `shiftWrite()`, and `append()` stage modified chunk payloads and pending deletions.
@@ -126,8 +114,6 @@ Operations such as `write()`, `shiftWrite()`, and `append()` stage modified chun
 Changes are published through `flush()` rather than requiring every logical write operation to immediately modify physical files.
 
 ### ADR 0005.007: Write Finalization and Error Handling
-
-**V0.1**
 
 Use `flush()` as the boundary for publishing pending changes.
 
@@ -147,8 +133,6 @@ Obsidian's filesystem operations do not provide a transaction across multiple fi
 The previous storage state must remain available as a fallback while the new physical chunk state is being published.
 
 ### ADR 0005.008: UTF-8 Validation and Read Boundaries
-
-**V0.1**
 
 FileStream operates on UTF-8 encoded bytes and validates sequences when reading data as text.
 
@@ -181,8 +165,6 @@ A continuation byte cannot independently represent a valid UTF-8 character. Its 
 
 ### ADR 0005.009: Logical Stream End and EOF
 
-**V0.1**
-
 EOF (End of File) represents the end of available logical stream data, not simply the end of an individual physical chunk.
 
 Reaching the end of one physical chunk does not indicate EOF when another logical chunk exists.
@@ -197,8 +179,6 @@ The implementation must distinguish between:
 Missing payload bytes inside an existing logical slot are treated as zero-filled bytes according to the current read behavior. This is different from reaching EOF.
 
 ### ADR 0005.010: FileStream and IndexManager Boundary
-
-**V0.1**
 
 FileStream coordinates a dedicated `IndexManager` for the persisted physical
 index. This subsection defines only the integration boundary; the index
@@ -252,7 +232,5 @@ policies.
 - [ADR 0007: MarkDB Index Management and Synchronization Strategy](./0007-markdb-index-management-and-synchronization-strategy.md)
 
 ## Version History
-
-**V0.1**
 
 Initial proposed decision defining the FileStream architecture, storage format, logical chunk management, byte-based positioning, UTF-8 validation, and stream boundary behavior.

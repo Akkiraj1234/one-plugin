@@ -40,8 +40,6 @@ Saving after every change creates unnecessary writes, while saving only during s
 
 ### ADR 0003.001: Shared Settings Object
 
-**V0.1**
-
 `OnePluginSettingTab` loads saved settings, merges them with the defaults, and wraps the resulting object in `DirtyObject`.
 
 Applications access the complete settings object:
@@ -56,8 +54,6 @@ Each application should only read and update its own settings. Plugin-wide setti
 The shared object is mutable, and ownership is maintained through developer conventions rather than runtime restrictions.
 
 ### ADR 0003.002: Change Tracking and Persistence
-
-**V0.1**
 
 `DirtyObject` uses a recursive Proxy to track changes to nested plain objects and arrays. It records mutation paths and maintains a shared dirty state.
 
@@ -93,8 +89,6 @@ await dirty.safeDirty(async (settings) => {
 
 ### ADR 0003.003: Path-Based Change Notifications
 
-**V0.1**
-
 `settingEventTree` uses a Trie to store listeners by dot-separated paths.
 
 For example, registering `hobby-manager.enabled` creates:
@@ -114,8 +108,6 @@ Each listener receives the current value at its registered path.
 - Listener errors are logged without stopping other listeners.
 
 ### ADR 0003.004: Application Settings UI
-
-**V0.1**
 
 Applications can request their own settings container through `createContainer(id)`.
 
@@ -159,7 +151,5 @@ Applications must follow these rules:
 - Dot-separated paths limit which setting keys can be observed.
 
 ## Version History
-
-**V0.1**
 
 Initial accepted decision defining shared settings, dirty tracking, debounced persistence, and path-based change notifications.

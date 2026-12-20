@@ -30,8 +30,6 @@ MarkDB will maintain a separate WAL file for each database. WAL records must be 
 
 ### ADR 0006.001: WAL Organization
 
-**V0.1**
-
 WAL files will be stored inside a `.wal` directory under the configured database root.
 
 - Each database has its own WAL file.
@@ -40,8 +38,6 @@ WAL files will be stored inside a `.wal` directory under the configured database
 - WAL files are managed internally by MarkDB.
 
 ### ADR 0006.002: WAL Format
-
-**V0.1**
 
 The WAL will use a custom line-oriented text format.
 
@@ -62,8 +58,6 @@ MARKDB-WAL: v1
 
 ### ADR 0006.003: Write and Commit Process
 
-**V0.1**
-
 The WAL manager collects pending mutations, assigns transaction IDs, appends `PREPARE`, applies the transaction, updates commit metadata, and confirms the commit before WAL cleanup.
 
 WAL files use Obsidian's `DataAdapter`, and subsequent transaction records are written with `DataAdapter.append()` rather than rewriting the existing log.
@@ -71,8 +65,6 @@ WAL files use Obsidian's `DataAdapter`, and subsequent transaction records are w
 Only one unresolved transaction per database may be processed at a time.
 
 ### ADR 0006.004: Startup Recovery
-
-**V0.1**
 
 During startup, MarkDB scans WAL files and compares transaction IDs with the corresponding database commit ID.
 
@@ -82,8 +74,6 @@ During startup, MarkDB scans WAL files and compares transaction IDs with the cor
 - Recovery must complete before an affected database becomes available.
 
 ### ADR 0006.005: Synchronization Policy
-
-**V0.1**
 
 WAL files remain local and must not be synchronized. Database files use Markdown so they work with normal Obsidian Sync settings.
 
@@ -110,12 +100,8 @@ WAL persistence adds storage complexity and requires commit tracking, but provid
 
 ## Version History
 
-**V0.1**
-
 Initial proposal for per-database WAL files, append-only transaction records, UUIDv7 identifiers, and startup recovery.
 
-> **V1.0**
->
 > The WAL format is now generic rather than transaction-specific. It is an append-only operation log containing an operation timestamp, consumer type, action, target path, and associated data.
 >
 > WAL headers use `MARKDB-WAL | v1 | <commit-id>` and contain neither a physical file size nor a header creation timestamp. WAL records retain their own Unix timestamp in milliseconds.

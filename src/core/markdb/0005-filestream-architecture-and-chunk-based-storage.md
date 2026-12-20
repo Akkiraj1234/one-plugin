@@ -1,38 +1,56 @@
-# New ADR Decisions on FileStream
+# FileStream Architecture: Chunk-Based Storage
 
-This document contains additional decisions made during FileStream development. It also supersedes older ADR decisions where they conflict with the updated decisions documented here. Outdated decisions should be removed or replaced accordingly.
+This document records the current FileStream decisions. It supersedes earlier
+FileStream decisions where they conflict with this document. Unspecified
+implementation details remain open until they are defined by the
+implementation.
 
----
+## 1. Logical and Physical Storage
 
-### 1. UTF-8 Characters Across Physical File Boundaries
+FileStream exposes one logical, byte-oriented stream backed by multiple
+fixed-size physical files. A physical file always has the same size,
+regardless of how much application data it contains. It may contain:
 
-When writing multiple bytes to a continuous stream, we will not attempt to keep UTF-8 characters within a single physical file.
+- application bytes, including `0x00`;
+- unused or reserved space; and
+- one chunk link marker.
 
-A multi-byte UTF-8 character may span across two physical files. For example, a 4-byte emoji may have its first 2 bytes at the end of one file and the remaining 2 bytes at the beginning of the next file.
+Unused space and byte values must not be interpreted as invalid data, missing
+data, or end of stream. FileStream reads, writes, shifts, and maintains byte
+positions; it does not infer the meaning of application data from its values.
 
-This decision avoids unnecessary restrictions on physical file boundaries and supports byte-oriented operations.
+### Logical chunks and offsets
 
-### 2. UTF-8 Reading and Decoding
+The current logical address space uses fixed-size chunk slots:
 
-Never decode UTF-8 bytes independently from physical files.
+```ts
+globalOffset = chunkIndex * CHUNK_SIZE + localOffset;
+```
 
-Physical file contents must first be read as bytes. If a UTF-8 character spans multiple files, the required bytes must be assembled before decoding.
+This formula remains valid for logical addressing, but it does not describe
+the complete physical reading path. Resolving a numeric offset must use
+current chunk metadata. Physical file size, unused space, and physical links
+must not be confused with logical chunk capacity or stream content.
 
-UTF-8 validation and decoding should happen only after the complete required byte sequence is available. This prevents incomplete multi-byte characters from being incorrectly treated as corrupted data.
+### Physical and virtual EOF
 
-### 3. Local Positions and Global Offsets
+- **Physical EOF** is the end of one physical file. Reaching it does not imply
+  that the logical stream has ended.
+- **Virtual EOF** is the end of the logical FileStream stream. It is determined
+  by stream addressing and storage metadata, never by zero bytes, unused space,
+  or a physical file boundary.
 
-FileStream will support two types of positions through the existing `StreamPosition` type:
+## 2. Stream Positions
+
+FileStream supports the existing position type:
 
 ```ts
 export type StreamPosition = number | ChunkIndex;
 ```
 
-Both position types are supported, but they serve different purposes.
+### Local positions
 
-**Local position (`ChunkIndex`)**
-
-A local position identifies a physical chunk and a byte offset within that chunk.
+A `ChunkIndex` identifies a physical chunk and a byte offset within it:
 
 ```ts
 {
@@ -41,103 +59,222 @@ A local position identifies a physical chunk and a byte offset within that chunk
 }
 ```
 
-Local positions are the preferred addressing method for applications and indexes.
+Local positions are preferred for application indexes and persistent
+references. They identify a chunk directly and do not depend on its current
+order. Inserting a chunk before it does not invalidate the position if the
+original chunk and its contents remain unchanged.
 
-They directly identify the physical file and byte location without requiring global offset calculations.
+If an operation splits, merges, redistributes, or otherwise changes chunk
+contents, FileStream is responsible for preserving local-position validity and
+updating affected indexes. Callers must not manage physical restructuring.
 
-**Global position (`number`)**
+### Global positions
 
-A global position represents a numeric byte offset in the logical stream.
+A numeric position is a global byte offset in the logical stream. It remains
+supported for convenience and internal operations. FileStream must resolve it
+to a chunk and local offset using current metadata.
 
-FileStream will continue supporting numeric positions for convenience and internal operations.
+The numeric offset itself is not stale when the chunk layout changes, but a
+previously cached mapping from that offset to a local position may be. Such a
+mapping must be recalculated whenever chunk layout or link metadata could have
+changed.
 
-When a numeric position is supplied, FileStream must resolve it into the appropriate physical chunk and local offset using the current chunk metadata.
+## 3. UTF-8 Boundaries
 
-### 4. Local Positions Are the Preferred Addressing Method
+FileStream is byte-oriented and does not keep UTF-8 characters inside one
+physical file. A multi-byte character may span files.
 
-Applications and indexes should store `ChunkIndex` positions instead of global numeric offsets.
+Physical files must therefore be read as bytes and assembled before UTF-8
+validation or decoding. An incomplete character at a physical boundary is not
+corruption and must not be decoded independently. The existing `continues`
+concept remains reserved for an incomplete UTF-8 sequence during reading; it
+must not be used as the name of a storage-control marker.
 
-Local positions are tied to chunk identity rather than the chunk's position in the overall sequence.
+## 4. Chunk Link Markers
 
-Inserting another chunk before an existing chunk does not invalidate its local position, provided the original chunk ID and its internal content remain unchanged.
+A **chunk link marker** is a reserved sequence inside a physical file. It tells
+FileStream that logical reading must continue in the next physical file
+provided by `ChunkManager`.
 
-**FileStream is responsible for maintaining the validity of local positions.**
-
-If an operation splits, merges, redistributes, or otherwise changes chunk contents, FileStream must handle the necessary position adjustments and index updates internally.
-
-Applications and users of FileStream should not need to know about physical chunk restructuring or manually update their stored positions.
-
-The public addressing interface should remain stable even when FileStream changes its internal chunk organization.
-
-### 5. Global Offset Resolution and Cached Positions
-
-Global offsets remain supported, but their resolution must use the current chunk metadata.
-
-A previously resolved global offset-to-local-position mapping may become stale when relevant chunk layout or continuation metadata changes.
-
-Therefore, FileStream must not blindly reuse cached global offset resolutions after changes that could affect the mapping.
-
-When necessary, the global offset must be resolved again using the current metadata.
-
-A numeric global offset itself is not necessarily stale; its mapping to a physical chunk and local offset is what may become stale.
-
-### 6. Chunk Continuation and Logical Data Length
-
-Physical chunks may contain unused or reserved space.
-
-We will not shift all existing data merely to fill unused space when additional data needs to be written.
-
-Instead, FileStream can create another physical chunk and mark the appropriate chunk as continuing into it.
-
-Chunk metadata will eventually track:
-
-- Which physical chunk continues into another chunk.
-- How many meaningful data bytes a chunk contains.
-- Whether reading should continue into the next chunk or stop.
-
-This allows FileStream to distinguish meaningful data from unused space within a physical chunk.
-
-The exact metadata representation and data structure can be finalized during implementation.
-
-### 7. Fixed-Size Logical Chunk Addressing
-
-The current addressing model uses fixed-size logical chunk slots.
-
-Global numeric offsets can therefore use the chunk's logical index and its local offset:
+The current marker is:
 
 ```ts
-globalOffset = chunkIndex * CHUNK_SIZE + localOffset;
+const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x6c]);
 ```
 
-This calculation remains valid under the fixed-size logical addressing model.
+These four bytes are the UTF-8 encoding of the reserved character `\uFDD0l`.
+The marker is stored inside the physical file and consumes four bytes of its
+physical capacity. It is a storage-control marker, not application data, and
+must be recognized before application-level UTF-8 decoding.
 
-However, the existence of unused space and continuation metadata means that the logical address space and the amount of meaningful readable data must not be treated as interchangeable.
+The marker:
 
-Continuation-aware reading must respect the chunk metadata rather than assuming that every physical chunk contains a completely filled payload.
+- represents a physical storage transition, not EOF;
+- is not application data and must not be passed to UTF-8 decoding;
+- may appear before the physical file is full; and
+- does not make surrounding unused space invalid or meaningful as EOF.
 
-### 8. Local and Global Position Responsibilities
+`ChunkManager` owns chunk identity and ordering and supplies the next chunk.
+The marker identifies where traversal changes files; it does not independently
+store or manage the ordering.
 
-The responsibilities of the two position types are:
+The current design supports one marker per physical file. Multiple markers may
+be considered later, but their compatibility and behavior are not part of this
+contract.
 
-- `ChunkIndex`: Preferred for persistent references, application indexes, and direct physical addressing.
-- `number`: Supported for convenient logical stream addressing.
-- Chunk metadata: Responsible for describing meaningful data length and continuation relationships.
-- FileStream: Responsible for resolving either position type into the correct physical location.
+The marker's exact capacity handling beyond its known four-byte size remains
+deferred. Marker space is not external or free when calculating available
+capacity.
 
-Applications should prefer local positions when they need stable references to physical chunk contents.
+Conceptually, a partially used file may link to another file:
 
-Global positions may be used when convenient, but callers must account for changes that can affect their resolution.
+```text
+Physical file A: [data] [unused space] [chunk link marker]
+                                                   |
+                                                   v
+Physical file B: [more data] [unused space]
+```
 
-### 9. Future Metadata Improvements
+## 5. Reading and Linking
 
-The current implementation does not need a complete global-offset mapping system based on continuation metadata immediately.
+When reading reaches a chunk link marker, FileStream must move to the next
+physical chunk supplied by `ChunkManager`. Unused space is not automatically
+skipped merely because it is unused; the marker determines when reading
+transitions to the next physical file. FileStream must not stop merely because
+it reached physical EOF. The logical stream may continue through several
+physical files without any of them being full.
 
-A future improvement may extend the chunk index or introduce another data structure that tracks each chunk's meaningful byte length and continuation relationship.
+FileStream must maintain or use the metadata needed to identify linked files
+and resolve their relationships. Global offsets use the fixed-size logical
+chunk-addressing model; chunk link markers determine physical reading
+transitions; and `ChunkManager` provides the next physical chunk. Complete
+global-offset resolution across non-sequential physical traversal is deferred.
+More accurate mapping and future metadata optimizations may be added later.
 
-This could allow FileStream to resolve global offsets more accurately across chunks with unused space.
+## 6. Shift and Insertion
 
-This improvement is deferred until it is needed. The current fixed-size logical addressing model and support for both position types remain in place.
+When inserting data at an existing position, a shift operates locally on the
+affected physical file. It may create a new fixed-size physical file for
+overflow instead of shifting every later physical file. This describes the
+shift operation, not every write operation: an ordinary overwrite replaces
+bytes without shifting or preserving following data, while an insertion shift
+preserves the affected data and handles overflow.
 
----
+For example, assume three 100-byte files contain 100 bytes of existing data
+each. Inserting 30 bytes at offset 20 in file A causes overflow and should,
+conceptually:
 
-**Summary of the addressing decision:** FileStream supports both numeric global offsets and local `ChunkIndex` positions. Local positions are preferred for persistent references, while global offsets remain a supported convenience. Chunk identity, local offsets, and continuation metadata determine the physical location and reading behavior.
+1. Read the affected data from file A.
+2. Insert the new bytes and preserve the remaining order.
+3. Write the portion that fits in file A.
+4. Put overflow or shifted data in a new file.
+5. Place or move the chunk link marker where reading must transition.
+6. Leave the existing later files unchanged.
+
+```text
+Before: A [100 bytes] -> B [100 bytes] -> C [100 bytes]
+After:  A [data + insertion] -> D [overflow] -> B -> C
+```
+
+Here, D is the newly created overflow file. The exact byte distribution depends
+on file capacity and marker size. The marker must move as needed so it remains
+at the transition point. `ChunkManager` changes the order from `A -> B -> C`
+to `A -> D -> B -> C`, while FileStream moves bytes and places the marker.
+FileStream must not maintain a second ordering system or shift the contents of
+the existing files B and C.
+
+## 7. Responsibilities and Deferred Decisions
+
+- **FileStream:** Reads and writes bytes, resolves positions, handles UTF-8
+  boundaries, shifts local data, creates overflow files, recognizes chunk link
+  markers, and maintains position validity.
+- **ChunkManager:** Maintains chunk identity and ordering, inserts chunks, and
+  supplies the next chunk during traversal.
+- **Chunk link marker:** Indicates the transition from the current physical
+  file to the next file supplied by `ChunkManager`.
+
+The following decisions remain deferred:
+
+- supporting multiple chunk link markers in one physical file;
+- exact marker-capacity handling beyond the known four-byte marker;
+- complete global-offset mapping across physical links; and
+- future metadata optimizations.
+
+## 8. Physical Traversal and Logical Read Progress
+
+FileStream distinguishes between physical byte traversal and logical read progress.
+
+- **Physical traversal** tracks the current physical chunk and local byte offset.
+- **Logical read progress** tracks the number of application bytes returned to the caller.
+
+These values are independent because a chunk link marker and its surrounding unused space do not contribute to the requested application byte count.
+
+### Reading across linked chunks
+
+When a read reaches a chunk link marker:
+
+1. FileStream stops reading application data from the current physical chunk.
+2. The marker and remaining unused space in that chunk are skipped.
+3. FileStream obtains the next physical chunk from `ChunkManager`.
+4. Reading resumes at local offset zero in the next chunk.
+5. Only application bytes copied into the result contribute to the requested read length.
+
+For example, if a read requests 100 KB and the current chunk contains 60 KB of application data before its link marker, FileStream reads the remaining 40 KB from the next chunk.
+
+The result contains exactly 100 KB of application data, even though physical traversal may cover more than 100 KB.
+
+### Physical capacity and EOF
+
+Chunk link markers do not reduce the physical capacity of a chunk or change the fixed-size chunk addressing model.
+
+Each physical chunk retains its full `CHUNK_SIZE` capacity. Unused space, marker bytes, and application bytes all occupy physical positions within that capacity.
+
+Logical EOF continues to be determined by the allocated logical chunk capacity and storage metadata, not by the location of a chunk link marker.
+
+### Writing and marker relocation
+
+When writing or appending data into available space before a chunk link marker, FileStream must update the marker position as necessary.
+
+If the available space is consumed, the marker is removed or relocated to the appropriate transition point so that reading continues into the next physical chunk.
+
+Writing must preserve the physical chunk capacity and maintain the validity of affected local positions and indexes.
+
+### Position resolution
+
+Local positions identify a physical chunk and an offset within that chunk. They remain the preferred way to access stable physical locations.
+
+Numeric global offsets are convenience positions resolved using current chunk metadata. They must not be used as a substitute for physical traversal through chunk link markers.
+
+Chunk link markers control physical transitions, while `ChunkManager` controls physical chunk ordering. Neither changes the fixed-size physical capacity of individual chunks.
+
+Until these decisions are finalized, callers should prefer `ChunkIndex` for
+stable references and use numeric positions only as convenient logical offsets
+whose resolution may need to be refreshed.
+
+### Written End and Logical EOF (Unconfirmed)
+
+FileStream currently has a `getWrittenEndLocked()` helper that calculates the absolute end offset using the final physical chunk's payload length.
+
+The current implementation assumes that all preceding chunks are completely filled:
+
+```ts
+return (length - 1) * CHUNK_SIZE + payload.byteLength;
+```
+
+However, this assumption may not remain valid when physical chunks contain chunk link markers, unused space, or non-sequential physical traversal.
+
+The relationship between the following concepts requires further clarification:
+
+- Allocated physical chunk capacity.
+- Actual written application data.
+- Logical stream end.
+- Physical traversal through linked chunks.
+
+**Current decision:**
+
+- Keep `getLogicalEOFLocked()` unchanged.
+- Do not modify `getWrittenEndLocked()` yet.
+- Do not treat `getWrittenEndLocked()` as a confirmed calculation of logical EOF.
+- Revisit its implementation when append and write operations are designed.
+
+This decision is intentionally deferred. No new EOF calculation or storage behavior is established by this section.

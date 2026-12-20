@@ -48,8 +48,6 @@ The two index layers provide the mapping required to locate and update data effi
 
 ### ADR 0007.001: Index Separation and Ownership
 
-**V0.1**
-
 MarkDB will maintain two independent index layers.
 
 | Index             | Responsibility               | Owner       |
@@ -62,8 +60,6 @@ The File Index is mandatory for FileStream. Application indexes are optional.
 Applications must never access or modify the File Index directly.
 
 ### ADR 0007.002: File Index and B+ Tree
-
-**V0.1**
 
 FileStream will use a B+ Tree for its physical File Index.
 
@@ -79,8 +75,6 @@ When a chunk changes size, FileStream updates the affected leaf and its ancestor
 
 The B+ Tree will use the custom FileStream storage format defined in ADR 0005, not JSON.
 
-> **V1.0**
->
 > The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
 >
 > `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.
@@ -92,8 +86,6 @@ The B+ Tree will use the custom FileStream storage format defined in ADR 0005, n
 > The B+ Tree, application-index API, lazy application-index loading, and source revisions described in V0.1 remain planned work and are not currently active implementation claims.
 
 ### ADR 0007.003: Application Indexes
-
-**V0.1**
 
 Applications may create their own indexes for application-specific lookups.
 
@@ -123,8 +115,6 @@ Application indexes must use logical stream positions, never physical chunk path
 
 ### ADR 0007.004: Index Loading and Caching
 
-**V0.1**
-
 Indexes will use lazy loading and in-memory caching.
 
 - The File Index is loaded when FileStream opens.
@@ -137,8 +127,6 @@ Indexes will use lazy loading and in-memory caching.
 The index manager must prevent concurrent operations from overwriting newer index state.
 
 ### ADR 0007.005: Index Updates
-
-**V0.1**
 
 Index updates must be coordinated with their corresponding data mutations.
 
@@ -162,8 +150,6 @@ A revision mismatch indicates that an index may be stale and must be updated or 
 
 ### ADR 0007.006: Persistence and Recovery
 
-**V0.1**
-
 MarkDB will coordinate index persistence with database writes.
 
 - File Index changes must be protected by the database's WAL commit process.
@@ -177,8 +163,6 @@ An application index is derived data. It must never be treated as the authoritat
 WAL and database recovery behavior are defined in [ADR 0006](./0006-markdb-write-ahead-logging-and-recovery-strategy.md).
 
 ### ADR 0007.007: Logical File Editing
-
-**V0.1**
 
 MarkDB database implementations will interact with FileStream as one logical, editable file.
 
@@ -236,12 +220,8 @@ The exact stream API and chunk redistribution algorithms will be defined during 
 
 ## Version History
 
-**V0.1**
-
 Initial proposal defining separate index layers, B+ Tree-based file indexing, application indexes, lazy loading, logical file editing, and coordinated index persistence.
 
-> **V1.0**
->
 > The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
 >
 > `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.

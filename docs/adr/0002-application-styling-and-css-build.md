@@ -38,8 +38,6 @@ Each application should own its stylesheets, while the build system handles coll
 
 ### ADR 0002.001: Global DOM Styles
 
-**V0.1**
-
 Each application can provide an `index.css` file.
 
 - The build system discovers all `index.css` files under `src/`.
@@ -47,8 +45,6 @@ Each application can provide an `index.css` file.
 - Obsidian loads the generated stylesheet normally.
 
 ### ADR 0002.002: CSS Namespace Convention
-
-**V0.1**
 
 Global application styles must use a unique namespace based on the application ID.
 
@@ -80,8 +76,6 @@ Avoid unscoped selectors that could affect other applications or Obsidian. Custo
 
 ### ADR 0002.003: Shadow DOM Styles
 
-**V0.1**
-
 Shadow DOM styles use a separate `shadow.css` file.
 
 - These files are not included in the global stylesheet.
@@ -105,8 +99,6 @@ shadowRoot.appendChild(style);
 Shadow DOM provides style isolation, so application root namespace selectors are unnecessary. Custom properties and keyframe names should still be named carefully.
 
 ### ADR 0002.004: CSS Build Responsibilities
-
-**V0.1**
 
 The build system follows these rules:
 
@@ -153,7 +145,5 @@ src/
 ```
 
 ## Version History
-
-**V0.1**
 
 Initial accepted decision defining CSS organization, application namespaces, and build behavior for global and Shadow DOM styles.

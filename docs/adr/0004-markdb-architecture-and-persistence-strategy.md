@@ -64,8 +64,6 @@ MarkDB will own its database instances and coordinate database operations throug
 
 ### ADR 0004.001: Centralized MarkDB Manager
 
-**V0.1**
-
 MarkDB will act as the central coordinator for database operations.
 
 Its responsibilities include:
@@ -82,8 +80,6 @@ Its responsibilities include:
 MarkDB remains the single authority responsible for managing database instances and their operations.
 
 ### ADR 0004.002: Managed Database Instances
-
-**V0.1**
 
 MarkDB will maintain a registry of active database instances. Applications opening the same database must receive the same managed instance.
 
@@ -129,8 +125,6 @@ Deletes a database.
 
 ### ADR 0004.003: Restricted Application API
 
-**V0.1**
-
 Applications will not receive the complete MarkDB manager. Instead, MarkDB will expose a restricted interface through:
 
 ```ts
@@ -142,8 +136,6 @@ This interface provides the operations required to interact with databases witho
 Internal save, scheduling, persistence, and recovery operations remain under MarkDB's control and are not exposed through the application-facing CRUD API.
 
 ### ADR 0004.004: Centralized Mutation Tracking
-
-**V0.1**
 
 MarkDB will centrally track mutations across all open database instances.
 
@@ -161,8 +153,6 @@ Applications should not need to manage the persistence state of individual datab
 The internal mutation tracking mechanism may use `DirtyObject` or another suitable implementation. The specific mechanism is not fixed by this decision.
 
 ### ADR 0004.005: Centralized Save Management
-
-**V0.1**
 
 MarkDB will coordinate saving through two internal operations.
 
@@ -188,8 +178,6 @@ The OnePlugin runtime will call `flushSave()` during shutdown to ensure pending 
 The exact write and recovery procedures are outside the scope of this ADR and belong in the dedicated persistence ADR.
 
 ### ADR 0004.006: Shared Data Access
-
-**V0.1**
 
 Multiple applications may access the same database instance. When one application modifies database data, other applications may still hold outdated values in their local variables or caches.
 
@@ -293,12 +281,8 @@ These ADRs define the persistence and physical storage mechanisms without duplic
 
 ## Version History
 
-**V0.1**
-
 Initial proposal defining centralized database management, managed instances, restricted application access, mutation tracking, save coordination, shared data access, and runtime lifecycle behavior.
 
-> **V1.0**
->
 > The implementation uses `MarkDbDatabase` as the in-memory mutation owner and `MarkDb` as the save coordinator.
 >
 > `MarkDbDatabase` keeps the latest pending string value, reports mutations to listeners, schedules save work, and exposes `flush()`. `MarkDb` serializes persistence through a shared mutex, persists the pending value through `FileStream`, and marks the database saved only after physical persistence succeeds.

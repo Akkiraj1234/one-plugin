@@ -14,9 +14,11 @@ import { lru } from "tiny-lru";
 const CHUNK_SIZE = 65_536;
 const DEFAULT_READ_SIZE = CHUNK_SIZE;
 const DEFAULT_READ_CHARACTERS = DEFAULT_READ_SIZE;
+const EMPTY_SPACE_MARKER = 0x20;
+
 const CHUNK_LINK_MARKER = new Uint8Array([
 	0xEF, 0xB7, 0x90, 0x6C
-]);
+] as const);
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
@@ -43,6 +45,23 @@ export interface ReadContinuation {
 	length: number;
 	bytes: Uint8Array;
 	remove_length: number;
+}
+
+/**
+ * Represents the result of reading the missing bytes of an incomplete UTF-8 sequence.
+ *
+ * Contains the completed continuation data and the logical stream position
+ * from which the next read operation should continue.
+ *
+ * This information is used to resume reading after completing an incomplete
+ * UTF-8 sequence across physical chunk boundaries.
+ *
+ * @property continuation - Missing bytes required to complete the UTF-8 sequence.
+ * @property cursor - Chunk position at which the next read operation should continue.
+ */
+interface ContinuationReadResult {
+	continuation: ReadContinuation;
+	cursor: ChunkIndex;
 }
 
 /**
@@ -82,25 +101,21 @@ export interface IncompleteUtf8Sequence {
 	prefixLength: number;
 }
 
-
 /**
- * Checks whether the bytes at the specified offset represent a chunk link marker.
+ * Represents the result of a raw byte read operation.
  *
- * The marker is a reserved 4-byte UTF-8 sequence (`EF B7 90 6C`),
- * representing `\uFDD0l`. It indicates that the current chunk's
- * logical data continues at another physical storage location.
+ * Contains the bytes read from the physical storage and the cursor
+ * indicating where the next read operation should continue.
  *
- * @param data - The byte array containing the potential marker.
- * @param offset - The byte offset at which to check for the marker.
- * @returns `true` if the link marker is present; otherwise, `false`.
+ * This information is used to preserve the physical read position
+ * when continuing across chunk boundaries.
+ *
+ * @property bytes - Raw application bytes read from physical storage.
+ * @property cursor - Physical position at which the next read should continue.
  */
-function isLinkMarker(data: Uint8Array, offset: number): boolean {
-	return (
-		data[offset] === 0xEF &&
-		data[offset + 1] === 0xB7 &&
-		data[offset + 2] === 0x90 &&
-		data[offset + 3] === 0x6C
-	);
+interface RawReadResult {
+	bytes: Uint8Array;
+	cursor: ChunkIndex;
 }
 
 /**
@@ -229,8 +244,6 @@ function inspectUtf8Range(bytes: Uint8Array): IncompleteUtf8Sequence | null {
 		if (remaining < sequenceLength) {
 			validateUtf8SequencePrefix(bytes, offset, remaining);
 
-			const partial = bytes.slice(offset);
-
 			return {
 				missingLength: sequenceLength - remaining,
 				prefix: bytes.slice(offset),
@@ -308,6 +321,67 @@ function getUtf8ByteLengthForCodePoints(bytes: Uint8Array, count: number): numbe
 
 	return offset;
 }
+
+/**
+ * Inspects a physical chunk for its chunk link marker.
+ *
+ * Application data may exist before the marker. Once the marker is found,
+ * only bytes matching EMPTY_SPACE_MARKER are permitted in the remaining
+ * payload. Any additional marker or unexpected data after the marker
+ * indicates corrupted chunk data.
+ *
+ * The marker identifies the physical transition to the next chunk;
+ * it is not application data and must not be passed to UTF-8 decoding.
+ *
+ * @param data - Physical chunk payload to inspect.
+ * @returns The marker's byte offset, or null if no marker is present.
+ * @throws MarkDbError.corruptedData if multiple markers or unexpected
+ * data are found after the first marker.
+ */
+function inspectChunkLinkMarker(data: Uint8Array): number | null {
+	const first = CHUNK_LINK_MARKER[0]!;
+
+	let offset = data.indexOf(first);
+
+	while (offset !== -1) {
+		if (
+			data[offset + 1] === CHUNK_LINK_MARKER[1] &&
+			data[offset + 2] === CHUNK_LINK_MARKER[2] &&
+			data[offset + 3] === CHUNK_LINK_MARKER[3]
+		) {
+			for (let i = offset + CHUNK_LINK_MARKER.length; i < data.length; i++) {
+				const byte = data[i]!;
+
+				if (byte === EMPTY_SPACE_MARKER) {
+					continue;
+				}
+
+				// Another complete marker.
+				if (
+					byte === first &&
+					data[i + 1] === CHUNK_LINK_MARKER[1] &&
+					data[i + 2] === CHUNK_LINK_MARKER[2] &&
+					data[i + 3] === CHUNK_LINK_MARKER[3]
+				) {
+					throw MarkDbError.corruptedData(
+						"Multiple chunk link markers found."
+					);
+				}
+
+				throw MarkDbError.corruptedData(
+					"Data found after the chunk link marker."
+				);
+			}
+
+			return offset;
+		}
+
+		offset = data.indexOf(first, offset + 1);
+	}
+
+	return null;
+}
+
 
 /**
  * Provides continuous UTF-8 text access to MarkDB's chunk-backed storage.
@@ -495,8 +569,8 @@ export class FileStream {
 	 *
 	 * @param position - Absolute byte offset or chunk-relative position.
 	 *                   Defaults to the beginning of the stream.
-	 * @param length - Maximum number of bytes to read.
-	 *                 Defaults to DEFAULT_READ_SIZE.
+	 * @param length   - Maximum number of bytes to read.
+	 *                   Defaults to DEFAULT_READ_SIZE.
 	 *
 	 * @returns The available bytes and any incomplete trailing UTF-8 sequence.
 	 *
@@ -522,10 +596,21 @@ export class FileStream {
 			const available = logicalEOF - offset;
 			const actualLength = Math.min(length, available);
 
-			const bytes = await this.readRawBytesLocked(
-				offset,
+			if (actualLength === 0) {
+				return {
+					bytes: new Uint8Array(0),
+					continuation: null
+				};
+			}
+
+			const cursor = this.resolveReadCursor(position);
+			const result = await this.readRawBytesLocked(
+				cursor,
 				actualLength
 			);
+
+			const bytes = result.bytes;
+
 
 			// A continuation byte at a non-zero position identifies an invalid
 			// interior character boundary. At offset zero it is corrupted UTF-8,
@@ -540,15 +625,18 @@ export class FileStream {
 
 			const incomplete = inspectUtf8Range(bytes);
 
-			const continuation = incomplete
+			const continuationResult = incomplete
 				? await this.getContinuationLocked(
-					offset + actualLength,
+					result.cursor,
 					incomplete,
 					logicalEOF
 				)
 				: null;
 
-			return { bytes, continuation };
+			return {
+				bytes,
+				continuation: continuationResult?.continuation ?? null
+			};
 		});
 	}
 
@@ -561,16 +649,15 @@ export class FileStream {
 	 *
 	 * Each code point occupies between one and four bytes in UTF-8.
 	 *
-	 * When characterCount is omitted, reads up to DEFAULT_READ_SIZE bytes.
-	 * When specified, reads additional batches until the requested number
-	 * of code points are available or logical EOF is reached.
+	 * Reads additional batches until the requested number of code points
+	 * is available or logical EOF is reached.
 	 *
 	 * The starting position must be a valid UTF-8 character boundary.
 	 *
 	 * @param position - Absolute byte offset or chunk-relative position.
 	 *                   Defaults to the beginning of the stream.
 	 * @param characterCount - Maximum number of Unicode code points to read.
-	 *                         If omitted, uses DEFAULT_READ_SIZE.
+	 *                         Defaults to DEFAULT_READ_CHARACTERS.
 	 *
 	 * @returns A string containing the available requested code points.
 	 *
@@ -582,46 +669,71 @@ export class FileStream {
 	 * @remarks
 	 * The operation is serialized through the FileStream mutex.
 	 */
-	async readString(position: StreamPosition = 0, characterCount: number = DEFAULT_READ_CHARACTERS): Promise<string> {
+	async readString(
+		position: StreamPosition = 0,
+		characterCount: number = DEFAULT_READ_CHARACTERS
+	): Promise<string> {
 		if (!Number.isSafeInteger(characterCount) || characterCount < 0) {
 			throw MarkDbError.invalidArgument("Invalid character read count.");
 		}
+
 		if (characterCount === 0) return "";
 
 		await this.initialize();
 
 		return this.mutex.runExclusive(async () => {
-			let offset = this.resolvePosition(position);
+			let logicalProgress = this.resolvePosition(position);
 			const logicalEOF = this.getLogicalEOFLocked();
+			if (logicalProgress >= logicalEOF) return "";
+
+			let cursor = this.resolveReadCursor(position);
 
 			let remaining = characterCount;
 			const parts: string[] = [];
 
-			while (offset < logicalEOF && (remaining === undefined || remaining > 0)) {
+			while (logicalProgress < logicalEOF && remaining > 0) {
+				const length = Math.min(
+					DEFAULT_READ_SIZE,
+					logicalEOF - logicalProgress
+				);
 
-				const length = Math.min(DEFAULT_READ_SIZE, logicalEOF - offset);
-				const bytes = await this.readRawBytesLocked(offset, length);
+				// Read application bytes across physical chunks.
+				const result = await this.readRawBytesLocked(
+					cursor,
+					length
+				);
 
+				const bytes = result.bytes;
+
+				// Validate the starting UTF-8 boundary.
 				if (parts.length === 0) {
 					const firstByte = bytes[0];
 
-					if (firstByte !== undefined && isUtf8ContinuationByte(firstByte)) {
+					if (
+						firstByte !== undefined &&
+						isUtf8ContinuationByte(firstByte)
+					) {
 						throw MarkDbError.invalidArgument(
 							"Read position is not a UTF-8 character boundary."
 						);
 					}
 				}
 
+				// Inspect the trailing UTF-8 sequence.
 				const incomplete = inspectUtf8Range(bytes);
-				let completeBytes = bytes;
-				let advanceLength = bytes.byteLength;
 
+				let completeBytes = bytes;
+				cursor = result.cursor;
+
+				// Fetch missing bytes when a character spans the read boundary.
 				if (incomplete !== null) {
-					const continuation = await this.getContinuationLocked(
-						offset + bytes.byteLength,
+					const continuationResult = await this.getContinuationLocked(
+						cursor,
 						incomplete,
 						logicalEOF
 					);
+
+					const continuation = continuationResult.continuation;
 
 					completeBytes = new Uint8Array(
 						bytes.byteLength + continuation.bytes.byteLength
@@ -633,16 +745,14 @@ export class FileStream {
 						bytes.byteLength
 					);
 
-					advanceLength += continuation.bytes.byteLength;
+					cursor = continuationResult.cursor;
 				}
 
-				const byteLength =
-					remaining === undefined
-						? completeBytes.byteLength
-						: getUtf8ByteLengthForCodePoints(
-							completeBytes,
-							remaining
-						);
+				// Determine how many bytes represent the requested code points.
+				const byteLength = getUtf8ByteLengthForCodePoints(
+					completeBytes,
+					remaining
+				);
 
 				let text: string;
 
@@ -658,18 +768,16 @@ export class FileStream {
 
 				parts.push(text);
 
-				if (remaining !== undefined) {
-					let count = 0;
+				let count = 0;
 
-					for (const _ of text) {
-						count++;
-					}
-
-					remaining -= count;
+				for (const _ of text) {
+					count++;
 				}
 
-				if (characterCount === undefined) break;
-				offset += advanceLength;
+				remaining -= count;
+
+				// Advance logical progress by application bytes consumed.
+				logicalProgress += byteLength;
 			}
 
 			return parts.join("");
@@ -708,7 +816,7 @@ export class FileStream {
 			// where continues means its end read from next file now 
 			// if there is alreaddy continues in that file we will just
 			// write ahead of it and put continues there again if its not 
-			// end of that phsycial file remmber logical eof and physical eof is differnt
+			// end of that phsyical file remmber logical eof and physical eof is differnt
 
 			// if shift not allowed then we will just overwrite data without 
 			// shifting or perserving anything tho it will also resepct the continues
@@ -742,59 +850,89 @@ export class FileStream {
 	}
 
 	/**
-	 * Reads a logical byte range across physical chunks.
+	 * Resolves a stream position into a physical chunk cursor.
 	 *
-	 * Resolves the requested range across the ordered chunk sequence and
-	 * assembles the corresponding payload bytes into one continuous array.
+	 * Unlike resolvePosition(), this method preserves the physical chunk
+	 * identity and local offset instead of converting the position into
+	 * a global logical offset.
 	 *
-	 * Missing payload bytes inside allocated logical chunk slots are
-	 * represented by zero-filled bytes.
+	 * @param position - Absolute byte offset or chunk-relative position.
+	 * @returns The physical chunk ID and local byte offset.
 	 *
-	 * @param offset - Absolute starting byte offset.
-	 * @param length - Number of bytes to read.
-	 * @returns The requested logical byte range as raw bytes.
-	 *
-	 * @throws {MarkDbError} If the offset or length is invalid.
-	 * @throws {MarkDbError} If the requested range exceeds logical EOF.
-	 * @throws {MarkDbError} If a required logical chunk is missing.
+	 * @throws {MarkDbError} If the position cannot be resolved.
 	 *
 	 * @remarks
 	 * The caller must already hold the FileStream mutex.
-	 * The requested range must already be within the logical stream.
-	 * This method does not perform UTF-8 validation or decoding.
 	 */
-	private async readRawBytesLocked(offset: number, length: number): Promise<Uint8Array> {
-		if (
-			!Number.isSafeInteger(offset) || offset < 0 ||
-			!Number.isSafeInteger(length) || length < 0 ||
-			!Number.isSafeInteger(offset + length)
-		) {
-			throw MarkDbError.invalidArgument("Invalid logical read range.");
+	private resolveReadCursor(position: StreamPosition): ChunkIndex {
+		if (typeof position !== "number") {
+			return {
+				chunkId: position.chunkId,
+				offset: position.offset
+			};
 		}
 
-		const logicalEOF = this.getLogicalEOFLocked();
+		const chunkIndex = Math.floor(position / CHUNK_SIZE);
+		const chunkId = this.chunkManager.get_id_at(chunkIndex);
 
-		if (offset > logicalEOF || length > logicalEOF - offset) {
+		if (chunkId === null) {
 			throw MarkDbError.invalidArgument(
-				"Read range exceeds the logical end of the stream."
+				"Cannot resolve physical chunk for stream position."
 			);
 		}
 
-		if (length === 0) return new Uint8Array(0);
-		let current = this.chunkManager.get_id_at(
-			Math.floor(offset / CHUNK_SIZE)
-		);
+		return {
+			chunkId,
+			offset: position % CHUNK_SIZE
+		};
+	}
 
-		if (current === null) {
-			throw MarkDbError.corruptedData(
-				"Missing chunk at requested logical offset."
-			);
+	/**
+	* Reads a logical byte range across physical chunks.
+	*
+	* Tracks physical traversal independently from logical read progress.
+	* When a chunk link marker is encountered, the marker and remaining
+	* unused space are skipped and reading continues from the next chunk.
+	*
+	* Only application bytes contribute to the requested read length.
+	*
+	* @param cursor - Starting physical chunk and local offset.
+	* @param length - Number of application bytes to read.
+	* @returns Read bytes and the updated physical cursor.
+	*
+	* @throws MarkDbError.invalidArgument if the requested range is invalid.
+	* @throws MarkDbError.corruptedData if a required chunk is missing.
+	*
+	* @remarks
+	* The caller must already hold the FileStream mutex.
+	* This method does not perform UTF-8 validation or decoding.
+	*/
+	private async readRawBytesLocked(cursor: ChunkIndex, length: number): Promise<RawReadResult> {
+		if (!Number.isSafeInteger(length) || length < 0) {
+			throw MarkDbError.invalidArgument("Invalid logical read length.");
+		}
+
+		if (
+			!cursor || typeof cursor.chunkId !== "string" || !cursor.chunkId ||
+			!Number.isSafeInteger(cursor.offset) || cursor.offset < 0 ||
+			cursor.offset >= CHUNK_SIZE ||
+			this.chunkManager.get_index_by_id(cursor.chunkId) === null
+		) {
+			throw MarkDbError.invalidArgument("Invalid physical read cursor.");
+		}
+
+		if (length === 0) {
+			return {
+				bytes: new Uint8Array(0),
+				cursor: { ...cursor }
+			};
 		}
 
 		const result = new Uint8Array(length);
-		let localOffset = offset % CHUNK_SIZE;
+		let current = cursor.chunkId;
+		let localOffset = cursor.offset;
 		let remaining = length;
-		let cursor = 0;
+		let written = 0;
 
 		while (remaining > 0) {
 			if (current === null) {
@@ -803,27 +941,95 @@ export class FileStream {
 				);
 			}
 
-			const segmentLength = Math.min(remaining, CHUNK_SIZE - localOffset);
 			const payload = await this.getChunkPayload(current);
-			const available = Math.min(segmentLength, Math.max(0, payload.byteLength - localOffset));
+			const markerOffset = inspectChunkLinkMarker(payload);
+
+			// A marker has already been reached at this local position.
+			if (markerOffset !== null && localOffset >= markerOffset) {
+				const next = this.chunkManager.get_next_id(current);
+
+				if (next === null) {
+					throw MarkDbError.corruptedData(
+						"Chunk link marker has no following chunk."
+					);
+				}
+
+				current = next;
+				localOffset = 0;
+				continue;
+			}
+
+			const physicalRemaining = CHUNK_SIZE - localOffset;
+
+			const readableUntilMarker =
+				markerOffset !== null
+					? markerOffset - localOffset
+					: physicalRemaining;
+
+			const segmentLength = Math.min(
+				remaining,
+				physicalRemaining,
+				readableUntilMarker
+			);
+
+			// A zero-length segment means the marker was reached.
+			if (segmentLength === 0) {
+				const next = this.chunkManager.get_next_id(current);
+
+				if (next === null) {
+					throw MarkDbError.corruptedData(
+						"Chunk link marker has no following chunk."
+					);
+				}
+
+				current = next;
+				localOffset = 0;
+				continue;
+			}
+
+			const available = Math.min(
+				segmentLength,
+				Math.max(0, payload.byteLength - localOffset)
+			);
 
 			if (available > 0) {
 				result.set(
-					payload.subarray(localOffset, localOffset + available),
-					cursor
+					payload.subarray(
+						localOffset,
+						localOffset + available
+					),
+					written
 				);
 			}
-
+			// Missing payload bytes remain zero-filled.
+			localOffset += segmentLength;
+			written += segmentLength;
 			remaining -= segmentLength;
-			cursor += segmentLength;
-			localOffset = 0;
 
-			if (remaining > 0) {
-				current = this.chunkManager.get_next_id(current);
+			// Physical chunk boundary.
+			if (localOffset >= CHUNK_SIZE) {
+				const next = this.chunkManager.get_next_id(current);
+
+				if (next === null && remaining > 0) {
+					throw MarkDbError.corruptedData(
+						"Unexpected end of logical chunk sequence."
+					);
+				}
+
+				if (next !== null) {
+					current = next;
+					localOffset = 0;
+				}
 			}
 		}
 
-		return result;
+		return {
+			bytes: result,
+			cursor: {
+				chunkId: current,
+				offset: localOffset
+			}
+		};
 	}
 
 	/**
@@ -1051,13 +1257,23 @@ export class FileStream {
 	/**
 	 * Gets the absolute end offset of the physically written chunk payload.
 	 *
-	 * Calculates the offset using the final chunk's position and its current
-	 * payload length. This assumes all preceding chunks are completely filled.
+	 * Calculates the offset using the final chunk's logical index and its
+	 * current physical payload length.
 	 *
-	 * @returns The absolute byte offset immediately after the written payload.
-	 * Returns 0 when no chunks exist.
+	 * The calculation assumes all preceding chunks are completely filled.
+	 * Its relationship with logical EOF and chunk link marker traversal
+	 * has not yet been finalized.
+	 *
+	 * @returns The absolute offset immediately after the final chunk's
+	 * physical payload. Returns 0 when no chunks exist.
+	 *
+	 * @throws {MarkDbError.corruptedData} If the final chunk cannot be found.
 	 *
 	 * @remarks
+	 * This calculation is provisional and must not be treated as a confirmed
+	 * logical EOF calculation.
+	 * The implementation is intentionally unchanged until the relationship
+	 * between written data, physical traversal, and logical EOF is finalized.
 	 * The caller must already hold the FileStream mutex.
 	 */
 	private async getWrittenEndLocked(): Promise<number> {
@@ -1101,47 +1317,75 @@ export class FileStream {
 	/**
 	 * Fetches and validates the missing bytes of an incomplete UTF-8 sequence.
 	 *
-	 * @param offset - Logical offset immediately after the requested byte range.
+	 * Continues reading from the supplied physical cursor, following chunk
+	 * link markers when necessary. The marker and unused space are skipped
+	 * by readRawBytesLocked() and are not included in the returned bytes.
+	 *
+	 * The fetched bytes are combined with the incomplete sequence prefix
+	 * and validated as a complete UTF-8 sequence.
+	 *
+	 * @param cursor - Physical position immediately after the previous raw read.
 	 * @param continuation - Information about the incomplete UTF-8 sequence.
 	 * @param logicalEOF - Current logical end of the stream.
-	 * @returns The fetched continuation bytes and their metadata.
+	 *
+	 * @returns The continuation metadata and updated physical cursor.
+	 *
+	 * @throws MarkDbError.corruptedData if the stream ends before the UTF-8
+	 * sequence can be completed or the completed sequence is invalid.
 	 *
 	 * @remarks
 	 * The caller must already hold the FileStream mutex.
+	 * Only the missing application bytes count toward logical read progress.
 	 */
 	private async getContinuationLocked(
-		offset: number,
+		cursor: ChunkIndex,
 		continuation: IncompleteUtf8Sequence,
 		logicalEOF: number
-	): Promise<ReadContinuation> {
-		if (logicalEOF - offset < continuation.missingLength) {
+	): Promise<ContinuationReadResult> {
+		const chunkIndex = this.chunkManager.get_index_by_id(cursor.chunkId);
+
+		if (chunkIndex === null) {
+			throw MarkDbError.corruptedData(
+				"Cannot resolve the continuation cursor."
+			);
+		}
+
+		const globalOffset = chunkIndex * CHUNK_SIZE + cursor.offset;
+
+		if (
+			globalOffset > logicalEOF ||
+			continuation.missingLength > logicalEOF - globalOffset
+		) {
 			throw MarkDbError.corruptedData(
 				"The stream ends inside a UTF-8 character."
 			);
 		}
 
-		const bytes = await this.readRawBytesLocked(
-			offset,
+		const result = await this.readRawBytesLocked(
+			cursor,
 			continuation.missingLength
 		);
 
 		const completeSequence = new Uint8Array(
-			continuation.prefixLength + continuation.missingLength
+			continuation.prefixLength + result.bytes.byteLength
 		);
 
 		completeSequence.set(continuation.prefix);
-		completeSequence.set(bytes, continuation.prefixLength);
+		completeSequence.set(result.bytes, continuation.prefixLength);
 
 		validateUtf8SequencePrefix(
 			completeSequence,
 			0,
-			completeSequence.length
+			completeSequence.byteLength
 		);
 
 		return {
-			length: continuation.missingLength,
-			bytes,
-			remove_length: continuation.prefixLength
+			continuation: {
+				length: result.bytes.byteLength,
+				bytes: result.bytes,
+				remove_length: continuation.prefixLength
+			},
+			cursor: result.cursor
 		};
 	}
 
