@@ -26,7 +26,6 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
 - [Example Structure](#example-structure)
-- [Version History](#version-history)
 
 ## Context
 
@@ -39,6 +38,10 @@ Each application should own its stylesheets, while the build system handles coll
 ### ADR 0002.001: Global DOM Styles
 
 Each application can provide an `index.css` file.
+
+> **ADR-0002.001 — Version 1.0 — 2026-11-16**
+>
+> Initial accepted decision defining CSS organization, application namespaces, and build behavior for global and Shadow DOM styles.
 
 - The build system discovers all `index.css` files under `src/`.
 - Discovered files are combined into one `styles.css`.
@@ -143,7 +146,3 @@ src/
         ├── index.css
         └── shadow.css
 ```
-
-## Version History
-
-Initial accepted decision defining CSS organization, application namespaces, and build behavior for global and Shadow DOM styles.

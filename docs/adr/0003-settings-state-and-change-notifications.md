@@ -26,7 +26,6 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
     - [ADR 0003.005: Usage Rules and Limitations](#adr-0003005-usage-rules-and-limitations)
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
-- [Version History](#version-history)
 
 ## Context
 
@@ -41,6 +40,10 @@ Saving after every change creates unnecessary writes, while saving only during s
 ### ADR 0003.001: Shared Settings Object
 
 `OnePluginSettingTab` loads saved settings, merges them with the defaults, and wraps the resulting object in `DirtyObject`.
+
+> **ADR-0003.001 — Version 1.0 — 2026-11-22**
+>
+> Initial accepted decision defining shared settings, dirty tracking, debounced persistence, and path-based change notifications.
 
 Applications access the complete settings object:
 
@@ -149,7 +152,3 @@ Applications must follow these rules:
 - `safeDirty()` provides synchronization for protected asynchronous operations.
 - Listener errors do not stop other listeners.
 - Dot-separated paths limit which setting keys can be observed.
-
-## Version History
-
-Initial accepted decision defining shared settings, dirty tracking, debounced persistence, and path-based change notifications.

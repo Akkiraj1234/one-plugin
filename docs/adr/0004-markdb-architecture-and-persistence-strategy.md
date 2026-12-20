@@ -79,6 +79,14 @@ Its responsibilities include:
 
 MarkDB remains the single authority responsible for managing database instances and their operations.
 
+> **ADR-0004.001 — Version 1.1 — 2026-12-12**
+>
+> The implementation uses `MarkDbDatabase` as the in-memory mutation owner and `MarkDb` as the save coordinator. FileStream owns chunk persistence and recovery, while MarkDB owns instance lifecycle and save coordination.
+>
+> **ADR-0004.001 — Version 1.0 — 2026-11-29**
+>
+> Initial proposal defining centralized database management, managed instances, restricted application access, mutation tracking, save coordination, shared data access, and runtime lifecycle behavior.
+
 ### ADR 0004.002: Managed Database Instances
 
 MarkDB will maintain a registry of active database instances. Applications opening the same database must receive the same managed instance.
@@ -152,6 +160,12 @@ Applications should not need to manage the persistence state of individual datab
 
 The internal mutation tracking mechanism may use `DirtyObject` or another suitable implementation. The specific mechanism is not fixed by this decision.
 
+> **ADR-0004.004 — Version 1.1 — 2026-12-12**
+>
+> `MarkDbDatabase` keeps the latest pending string value, reports mutations to listeners, and maintains the dirty state for the managed database.
+>
+> Concurrent mutation and save completion still require an explicit mutation generation or revision before save completion can be considered fully coordinated.
+
 ### ADR 0004.005: Centralized Save Management
 
 MarkDB will coordinate saving through two internal operations.
@@ -176,6 +190,10 @@ Forces pending changes to be processed immediately.
 The OnePlugin runtime will call `flushSave()` during shutdown to ensure pending changes are processed before MarkDB closes.
 
 The exact write and recovery procedures are outside the scope of this ADR and belong in the dedicated persistence ADR.
+
+> **ADR-0004.005 — Version 1.1 — 2026-12-12**
+>
+> `MarkDbDatabase` schedules save work and exposes `flush()`. `MarkDb` serializes persistence through a shared mutex and marks the database saved only after physical persistence succeeds.
 
 ### ADR 0004.006: Shared Data Access
 
@@ -278,15 +296,3 @@ These ADRs define the persistence and physical storage mechanisms without duplic
 - [ADR 0005: FileStream Architecture and Chunk-Based Storage](./0005-filestream-architecture-and-chunk-based-storage.md)
 - [ADR 0006: MarkDB Write-Ahead Logging and Recovery Strategy](./0006-markdb-write-ahead-logging-and-recovery-strategy.md)
 - [ADR 0007: MarkDB Index Management and Synchronization Strategy](./0007-markdb-index-management-and-synchronization-strategy.md)
-
-## Version History
-
-Initial proposal defining centralized database management, managed instances, restricted application access, mutation tracking, save coordination, shared data access, and runtime lifecycle behavior.
-
-> The implementation uses `MarkDbDatabase` as the in-memory mutation owner and `MarkDb` as the save coordinator.
->
-> `MarkDbDatabase` keeps the latest pending string value, reports mutations to listeners, schedules save work, and exposes `flush()`. `MarkDb` serializes persistence through a shared mutex, persists the pending value through `FileStream`, and marks the database saved only after physical persistence succeeds.
->
-> Database operations are limited to the text database API. FileStream owns chunk persistence and recovery, while MarkDB owns instance lifecycle, save scheduling, and the application-facing database API.
->
-> Concurrent mutation and save completion still require an explicit mutation generation or revision before save completion can be considered fully coordinated.

@@ -78,6 +78,8 @@ const text = await stream.readString(0, 100);
 | `initialize()`                           | `Promise<void>`            | Creates/discovers storage components and loads the physical index. Safe to call repeatedly. |
 | `readBytes(position?, length?)`          | `Promise<ReadBytesResult>` | Reads a UTF-8 byte range and reports an incomplete trailing sequence separately.            |
 | `readString(position?, characterCount?)` | `Promise<string>`          | Reads Unicode code points from a UTF-8 byte position and decodes them.                      |
+| `writeBytes(position, data, shift?)`     | `Promise<void>`            | Declared lower-level write operation; currently unfinished and not a supported persistence contract. |
+| `writeString(position, data, shift?)`    | `Promise<void>`            | Declared lower-level text write operation; currently unfinished and not a supported persistence contract. |
 
 `StreamPosition` is either a logical byte offset or a chunk position with a
 `chunkId` and byte `offset`. `ReadBytesResult` contains `bytes` and either a
@@ -106,10 +108,11 @@ of a UTF-8 character. Use its `bytes` to complete decoding and remove
 parts. `length` is the number of continuation bytes fetched from the logical
 stream.
 
-The active `FileStream` source currently exposes read methods only; write
-methods in the file are commented implementation work. The database handle
-therefore remains the intended application API, and this page does not promise
-direct stream writes.
+The active `FileStream` source exposes read methods and declares
+`writeBytes()`/`writeString()`, but the write methods are unfinished and do not
+provide a supported persistence contract. The database handle therefore
+remains the intended application API, and this page does not promise direct
+stream writes.
 
 ## Errors and helpers
 
@@ -139,9 +142,10 @@ MarkDB lifecycle management.
 
 The current source has an implementation mismatch worth knowing about:
 `MarkDbDatabase` calls `FileStream.read()` and `FileStream.write()`, while the
-active `FileStream` class declares `readBytes()` and `readString()` and has its
-write methods commented out. TypeScript currently reports this mismatch. The
-public handle shape above reflects the source contract, but this issue requires
-a separate source change and is intentionally not hidden by the API docs.
+active `FileStream` class declares `readBytes()` and `readString()` and only
+declares unfinished `writeBytes()` and `writeString()` methods. TypeScript
+currently reports this mismatch. The public handle shape above reflects the
+source contract, but this issue requires a separate source change and is
+intentionally not hidden by the API docs.
 
 The manager and database handle operations are also shown in the [MarkDB guide](../guides/markdb.md). Internal manager lifecycle methods and state are not part of the application contract.

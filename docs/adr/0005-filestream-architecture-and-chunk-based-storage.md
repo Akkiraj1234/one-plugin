@@ -5,19 +5,22 @@
 > **Author** : [Akhand Raj](https://github.com/Akkiraj1234)  
 > **Status** : Proposed  
 > **Date** : 9 December 2026  
-> **Decision:** Use a unified, byte-oriented FileStream backed by fixed-capacity logical chunks and dedicated storage management components.
+> **Decision:** Use one logical, byte-oriented FileStream backed by fixed-size physical chunks, with explicit chunk ordering and storage-control markers.
 
 ## Overview
 
-This ADR defines the architecture of FileStream, the low-level storage layer used by MarkDB.
+This ADR defines the current FileStream model. It supersedes earlier
+FileStream decisions where they conflict with this document. Unspecified
+implementation details remain open until they are defined by the
+implementation.
 
-FileStream provides reading and writing operations over a logical stream while managing its underlying physical chunk files. The architecture separates stream operations, logical chunk ordering, and physical index management.
-
-The storage format uses UTF-8 data and Markdown-compatible files to keep user data accessible outside OnePlugin.
+FileStream presents one logical stream over multiple physical Markdown chunk
+files. It keeps application bytes, physical traversal, UTF-8 validation, chunk
+ordering, and persistence coordination as separate responsibilities.
 
 For ADR conventions and the complete decision index, see the [ADR index](README.md).
 
-**## Table of Contents**
+## Table of Contents
 
 - [Context](#context)
 - [Decision](#decision)
@@ -34,203 +37,292 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
 - [Related ADRs](#related-adrs)
-- [Version History](#version-history)
 
 ## Context
 
-MarkDB was created to ensure that users own their data and can access it independently of OnePlugin. Even if users stop using Obsidian or OnePlugin, their stored data should remain readable and accessible.
+MarkDB stores user data in files that should remain inspectable and usable
+outside OnePlugin. The storage must work with Obsidian and file-based
+synchronization while allowing a logical stream to grow across multiple
+physical files.
 
-The storage format must also support synchronization across devices and work with different synchronization solutions, including Google Drive, Syncthing, and Obsidian Sync.
-
-UTF-8-based text storage provides a widely supported, human-readable format that works naturally with these tools. Users should be able to inspect and access their data without depending on a proprietary database engine.
-
-SQLite was considered, but it does not directly satisfy these two primary requirements: long-term user data accessibility and compatibility with file-based synchronization workflows.
-
-These requirements led to MarkDB's own storage format, built around UTF-8 data, Markdown-compatible files, and a chunk-based storage architecture.
+A physical file boundary is a storage detail, not a logical end of the stream.
+The design therefore needs stable byte positions, explicit chunk ordering,
+UTF-8 handling across physical boundaries, and a way to distinguish storage
+control bytes from application bytes.
 
 ## Decision
 
 ### ADR 0005.001: Storage Format and File Visibility
 
-Storage metadata and index files must use the `.md` extension.
+MarkDB storage metadata, index files, and physical chunk files use the `.md`
+extension. The files remain visible in the vault so users and synchronization
+tools can inspect and synchronize them without a proprietary database reader.
 
-The reasons for this decision are:
+FileStream exposes one logical, byte-oriented stream backed by multiple
+fixed-size physical files. A physical file may contain:
 
-- Obsidian can synchronize these files without requiring users to change their existing synchronization setup.
-- Files remain directly inside the vault instead of being placed in hidden directories.
-- Users can easily locate, open, and inspect their stored data.
-- Data remains accessible even when users stop using OnePlugin.
+- application bytes, including `0x00`;
+- unused or reserved space; and
+- one chunk link marker.
 
-Physical chunk files contain a versioned header followed by their raw payload. The header is managed by `FileStream`.
+Every physical file retains the same fixed physical capacity regardless of how
+much application data it contains.
+
+Unused space and byte values are not invalid data, missing data, or EOF.
+FileStream must not infer application-data meaning from a byte value.
+
+> **ADR-0005.001 — Version 1.0 — 2026-12-09**
+>
+> Initial proposed decision defining the FileStream architecture, storage format, logical chunk management, byte-based positioning, UTF-8 validation, and stream boundary behavior.
 
 ### ADR 0005.002: Physical Chunk Header
 
-Each physical chunk file starts with a versioned header followed by its raw payload.
+Each physical chunk begins with a versioned header followed by its raw
+payload. The header contains the format identifier, format version, physical
+file size, and associated commit identifier. The physical file size includes
+the header and payload and must match the actual file size when the header is
+validated.
 
-The header contains:
-
-- **Format identifier:** Identifies the chunk file format.
-- **Format version:** Identifies the version of the format.
-- **Physical file size:** Stores the complete file size, including the header and payload.
-- **Commit identifier:** Identifies the associated WAL commit.
-
-The physical file size must match the actual file size, and the payload must not exceed the logical chunk capacity.
+The header is managed and validated by FileStream. Header bytes are not part
+of the logical application byte stream.
 
 ### ADR 0005.003: Logical Chunk Capacity
 
-Each physical chunk has a fixed maximum size of 65,536 bytes (64 KiB), including both its header and payload.
+Each physical chunk has a fixed `CHUNK_SIZE` capacity of 65,536 bytes. The
+fixed capacity belongs to the physical chunk payload/addressing model; header
+bytes are separate from logical stream positions.
 
-The logical payload starts immediately after the header. Header bytes are excluded from logical stream positions and indexing.
+The current logical address model uses fixed-size chunk slots:
 
-A fixed chunk size keeps memory usage low and reduces the amount of data that needs to be read or written at once, making stream operations faster and more predictable.
+```ts
+globalOffset = chunkIndex * CHUNK_SIZE + localOffset;
+```
+
+This formula remains valid for logical addressing, but it does not describe
+the complete physical traversal when a chunk link marker redirects reading.
+Marker bytes and unused space occupy physical positions within the chunk
+capacity. Exact marker-capacity handling beyond the known marker size remains
+deferred.
 
 ### ADR 0005.004: Byte-Based Stream Positions
 
-All stream positions, lengths, and storage calculations use UTF-8 byte offsets rather than JavaScript string lengths or character counts.
+All stream positions and lengths are measured in UTF-8 bytes, not JavaScript
+characters or UTF-16 code units.
 
-FileStream supports two position representations:
+FileStream supports the existing position type:
 
-- **Absolute byte offset:** A numeric offset from the beginning of the logical stream.
-- **ChunkIndex:** A chunk identifier and a local byte offset within that chunk.
+```ts
+export type StreamPosition = number | ChunkIndex;
+```
+
+A local `ChunkIndex` identifies a chunk and byte offset:
+
+```ts
+{
+    chunkId: "chunk-id",
+    offset: 120
+}
+```
+
+Local positions are preferred for application indexes and persistent
+references because they identify a chunk directly. If an operation changes a
+chunk's contents, FileStream is responsible for preserving local-position
+validity and updating affected indexes.
+
+A numeric position is a logical byte offset convenience. FileStream resolves
+it using current chunk metadata. Cached mappings from numeric offsets to local
+positions must be recalculated when chunk layout or link metadata changes.
 
 ### ADR 0005.005: Logical Chunk Management
 
-Use a dedicated `ChunkManager` to maintain the logical ordering of chunks.
+`ChunkManager` owns chunk identity, logical ordering, insertion, and the next
+chunk used during physical traversal. FileStream must not maintain a second
+ordering system.
 
-ChunkManager uses [Fractional Indexing](https://github.com/rocicorp/fractional-indexing) to generate ordered identifiers, allowing new chunks to be inserted between existing chunks without renumbering the entire sequence.
+The current manager uses fractional identifiers and an in-memory linked-list
+ordering so a chunk can be inserted without renumbering later chunks. The
+ordering algorithm remains a `ChunkManager` responsibility.
 
-It maintains the logical order in memory using a linked-list-like structure, allowing efficient traversal between chunks.
+A chunk link marker identifies the point at which traversal changes physical
+files; it does not store or manage chunk ordering. Global offset resolution
+continues to use the fixed-size logical chunk-slot model. Complete global
+offset mapping across non-sequential physical traversal is deferred.
 
-This approach supports a potentially very large number of chunks without requiring complex indexing structures such as B+ trees or additional files to maintain chunk ordering.
-
-The goal is to keep chunk management simple, lightweight, and scalable as the logical stream grows.
+The marker is the reserved byte sequence `[0xef, 0xb7, 0x90, 0x6c]`, the
+UTF-8 encoding of the reserved sequence U+FDD0 followed by ASCII `l`. It is
+storage-control data, not application data, and the current design supports
+at most one marker per physical file.
 
 ### ADR 0005.006: Staged Write Operations
 
-Write operations modify pending stream state before publishing changes to physical storage.
+Writes and shifts operate on the logical stream while preserving fixed-size
+physical chunks. An ordinary overwrite replaces bytes without shifting later
+data. An insertion shift preserves the affected data and handles overflow
+locally.
 
-Operations such as `write()`, `shiftWrite()`, and `append()` stage modified chunk payloads and pending deletions.
+When an insertion overflows a physical chunk, FileStream may create a new
+overflow chunk instead of shifting every later physical file. For example:
 
-Changes are published through `flush()` rather than requiring every logical write operation to immediately modify physical files.
+```text
+Before: A [100 bytes] -> B [100 bytes] -> C [100 bytes]
+After:  A [data + insertion] -> D [overflow] -> B -> C
+```
+
+The conceptual shift is:
+
+1. Read the affected data from the current chunk.
+2. Insert the new bytes and preserve the remaining order.
+3. Write the portion that fits in the current chunk.
+4. Put overflow or shifted data in a new chunk.
+5. Place or move the link marker at the transition point.
+6. Leave unaffected later chunks unchanged.
+
+`ChunkManager` changes the order from `A -> B -> C` to `A -> D -> B -> C`;
+FileStream moves bytes and places the marker.
+
+The exact byte distribution depends on chunk capacity and marker space. The
+complete write and shift implementation remains subject to the deferred
+decisions in this ADR.
 
 ### ADR 0005.007: Write Finalization and Error Handling
 
-Use `flush()` as the boundary for publishing pending changes.
-
-The publication process coordinates WAL records, physical chunk updates, deletions, and index persistence.
-
-The intended publication order is:
+Pending changes must be published through the FileStream persistence boundary
+and coordinated with the WAL and physical index components. The intended
+publication order is:
 
 1. Write the required WAL records.
 2. Obtain the active WAL commit identifier.
-3. Write or remove the affected physical chunk files.
+3. Write or remove affected physical chunks.
 4. Save the updated physical index snapshot.
 
-The active commit identifier is included in chunk headers to associate physical chunk data with its corresponding commit.
+Obsidian's filesystem operations do not provide a transaction across multiple
+files. A failed publication must not silently discard the previous state.
 
-Obsidian's filesystem operations do not provide a transaction across multiple files. Therefore, the implementation must not assume that a flush is atomic.
-
-The previous storage state must remain available as a fallback while the new physical chunk state is being published.
+When data is written before a chunk link marker, FileStream must relocate or
+remove the marker as needed so that traversal still reaches the next chunk.
+Writing must preserve physical capacity and the validity of affected local
+positions and indexes. Exact marker-capacity behavior and complete write
+semantics remain deferred.
 
 ### ADR 0005.008: UTF-8 Validation and Read Boundaries
 
-FileStream operates on UTF-8 encoded bytes and validates sequences when reading data as text.
+FileStream reads physical files as bytes and assembles a logical range before
+performing UTF-8 validation or decoding. A multi-byte UTF-8 character may span
+physical files. An incomplete character at a physical boundary is therefore
+not corruption and must not be decoded independently.
 
-Read boundaries do not have to align with UTF-8 character boundaries. The implementation must distinguish incomplete sequences caused by read boundaries from invalid UTF-8 data.
+Read operations distinguish two kinds of progress:
 
-The following rules apply:
+- **Physical traversal:** the current physical chunk and local byte offset.
+- **Logical read progress:** the number of application bytes returned to the
+  caller.
 
-**Incomplete sequence at the end of a read**
+When a read reaches a link marker, FileStream:
 
-When a read reaches the end of its available bytes while a multi-byte UTF-8 sequence is incomplete, FileStream returns a continuation result.
+1. Stops reading application data from the current physical chunk.
+2. Skips the marker and the remaining unused space in that chunk.
+3. Obtains the next physical chunk from `ChunkManager`.
+4. Resumes at local offset zero in that chunk.
+5. Counts only application bytes copied into the result toward the requested
+   length.
 
-This indicates that additional bytes are required to complete the character. It is not immediately treated as corruption.
+The existing `continues` concept is reserved for an incomplete UTF-8 sequence
+during reading. It must not be used as the name of a storage-control marker.
+Invalid leading bytes, continuation bytes, overlong encodings, surrogate
+code points, and out-of-range code points must be rejected. Raw byte reads
+preserve application bytes without decoding them.
 
-**Orphaned continuation bytes at the beginning of a read**
-
-When a read begins with continuation bytes without the required leading byte in the expected sequence, the data is treated as corrupted.
-
-A continuation byte cannot independently represent a valid UTF-8 character. Its leading byte is required to determine and validate the complete sequence.
-
-**Additional validation rules**
-
-- UTF-8 characters may occupy one to four bytes.
-- Emoji are handled according to their encoded byte lengths. For example, `😀` occupies four bytes.
-- Invalid leading and continuation bytes must be rejected.
-- Overlong encodings must be rejected.
-- Surrogate code points must be rejected.
-- Code points outside the valid Unicode range must be rejected.
-- Incomplete sequences must not silently become replacement characters.
-- Raw byte operations must preserve the underlying encoded bytes without requiring text decoding.
+> **ADR-0005.008 — Version 1.1 — 2026-12-20**
+>
+> Updated the proposed FileStream model to define physical traversal separately from logical read progress, reserve the chunk link marker for storage control, and preserve UTF-8 sequences across physical boundaries.
 
 ### ADR 0005.009: Logical Stream End and EOF
 
-EOF (End of File) represents the end of available logical stream data, not simply the end of an individual physical chunk.
+FileStream distinguishes physical EOF from virtual EOF:
 
-Reaching the end of one physical chunk does not indicate EOF when another logical chunk exists.
+- **Physical EOF** is the end of one physical file and does not imply that the
+  logical stream has ended.
+- **Virtual EOF** is the end of the logical FileStream stream and is determined
+  by stream addressing and storage metadata.
 
-The implementation must distinguish between:
+FileStream must not treat zero bytes, unused space, a marker, or a physical
+file boundary as virtual EOF. Logical EOF remains determined by the allocated
+logical chunk capacity and storage metadata, not by the location of a link
+marker.
 
-- Reaching the end of a physical chunk.
-- Reaching the end of the logical stream.
-- Reaching the end of available bytes in a read.
-- Encountering an incomplete UTF-8 sequence.
+The current `getWrittenEndLocked()` calculation is unconfirmed because it
+assumes all preceding chunks are full:
 
-Missing payload bytes inside an existing logical slot are treated as zero-filled bytes according to the current read behavior. This is different from reaching EOF.
+```ts
+return (length - 1) * CHUNK_SIZE + payload.byteLength;
+```
+
+The relationship between allocated capacity, written application data,
+logical stream end, and linked physical traversal requires a later decision.
+Until then:
+
+- keep `getLogicalEOFLocked()` unchanged;
+- do not change `getWrittenEndLocked()`;
+- do not treat `getWrittenEndLocked()` as the confirmed logical EOF; and
+- revisit it when append and write operations are designed.
+
+> **ADR-0005.009 — Version 1.1 — 2026-12-20**
+>
+> Kept `getLogicalEOFLocked()` unchanged and left `getWrittenEndLocked()` unconfirmed until append and write operations define the relationship between allocated capacity, written data, and linked physical traversal.
 
 ### ADR 0005.010: FileStream and IndexManager Boundary
 
-FileStream coordinates a dedicated `IndexManager` for the persisted physical
-index. This subsection defines only the integration boundary; the index
-format, update ordering, application indexes, caching, and synchronization
-policy belong to [ADR 0007](./0007-markdb-index-management-and-synchronization-strategy.md).
+FileStream owns logical byte reads and writes, position resolution, physical
+chunk I/O, UTF-8 boundary handling, marker recognition, and coordination of
+storage persistence. `ChunkManager` owns chunk identity and ordering.
 
-`ChunkManager` remains responsible for in-memory logical ordering, while
-`IndexManager` handles the physical index state used to load and persist the
-chunk layout.
+`IndexManager` owns the persisted physical index and its index-specific
+format, update ordering, and synchronization policy. Those details belong to
+[ADR 0007](./0007-markdb-index-management-and-synchronization-strategy.md).
 
-FileStream initializes these components and loads the physical index before the
-stream is available for normal operations. WAL format and recovery policy are
-owned by [ADR 0006](./0006-markdb-write-ahead-logging-and-recovery-strategy.md)
-and are not decided by this proposed FileStream ADR. Finalization coordinates
-the storage components but does not redefine their individual persistence
-policies.
+FileStream initializes and coordinates these components without duplicating
+their internal responsibilities. WAL format and recovery policy belong to
+[ADR 0006](./0006-markdb-write-ahead-logging-and-recovery-strategy.md).
 
-### Alternatives Considered
+The following decisions remain deferred:
 
-1. **Single physical file:** Rejected because managing and synchronizing large files can make individual updates expensive. It also provides less flexibility for managing independent portions of the stream.
+- supporting multiple link markers in one physical file;
+- exact marker-capacity handling beyond the four-byte marker;
+- complete global-offset mapping across physical links; and
+- future metadata optimizations.
 
-2. **SQLite:** Considered as a traditional storage solution but rejected because it does not directly satisfy the requirements for independently accessible user data and compatibility with file-based synchronization workflows.
+## Alternatives Considered
 
-3. **Character-based positioning:** Rejected because UTF-8 characters have variable byte lengths, making character counts unsuitable for physical storage offsets.
-
-4. **Separate ReadStream and WriteStream:** Rejected because both operations share the same logical stream, chunk management, and position handling. A unified FileStream provides a simpler interface.
-
-5. **Sequential chunk numbering:** Rejected because inserting chunks would require updating subsequent identifiers. Fractional identifiers allow insertion without renumbering the entire sequence.
-
-6. **Immediate physical writes:** Rejected because individual logical operations can affect multiple chunks. Staging allows related changes to be coordinated during finalization.
+1. **Single physical file:** Rejected because large-file updates and
+   synchronization would make individual changes expensive.
+2. **SQLite:** Rejected because it does not directly satisfy independently
+   accessible user data and file-based synchronization requirements.
+3. **Character-based positioning:** Rejected because UTF-8 characters have
+   variable byte lengths.
+4. **Separate read and write streams:** Rejected because both operations share
+   logical positions, chunk management, and physical traversal.
+5. **Sequential chunk numbering:** Rejected because inserting chunks would
+   require renumbering later chunks. `ChunkManager` can preserve ordering with
+   inserted identities.
+6. **Immediate physical writes:** Rejected because one logical operation can
+   affect multiple chunks and persistence components.
 
 ## Consequences
 
-- Users can inspect and access their stored data without depending on OnePlugin.
-- Markdown-compatible storage supports existing file-based synchronization workflows.
-- Fixed logical chunk capacity provides predictable positioning.
-- Byte-based operations support UTF-8 text and emoji.
-- Fractional identifiers allow flexible chunk insertion.
-- A unified FileStream provides one interface for reading and writing.
-- Centralized header utilities prevent duplicated format handling.
-- Staged writes provide a clear persistence boundary.
-- Multiple components must coordinate to maintain consistent storage state.
-- UTF-8 validation adds complexity to text-oriented reads.
-- Multiple physical file operations cannot be treated as one atomic transaction.
-- WAL recovery and index consistency require additional coordination.
+- Users can inspect and synchronize Markdown-compatible storage files.
+- FileStream provides one logical byte stream over multiple physical chunks.
+- Physical boundaries no longer imply logical EOF.
+- Local chunk positions remain stable references when unaffected chunks are
+  inserted before them.
+- Chunk link markers add storage-control validation and traversal complexity.
+- UTF-8 validation must account for sequences spanning physical chunks.
+- Marker capacity, global mapping across physical links, and final write
+  semantics remain unresolved and must not be treated as implemented
+  contracts.
+- WAL and index coordination add persistence complexity.
 
 ## Related ADRs
 
 - [ADR 0004: MarkDB Architecture and Database Management Strategy](./0004-markdb-architecture-and-persistence-strategy.md)
 - [ADR 0006: MarkDB Write-Ahead Logging and Recovery Strategy](./0006-markdb-write-ahead-logging-and-recovery-strategy.md)
 - [ADR 0007: MarkDB Index Management and Synchronization Strategy](./0007-markdb-index-management-and-synchronization-strategy.md)
-
-## Version History
-
-Initial proposed decision defining the FileStream architecture, storage format, logical chunk management, byte-based positioning, UTF-8 validation, and stream boundary behavior.

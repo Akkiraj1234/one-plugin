@@ -37,24 +37,41 @@ WAL files will be stored inside a `.wal` directory under the configured database
 - The database root must not be hidden.
 - WAL files are managed internally by MarkDB.
 
+> **ADR-0006.001 — Version 1.1 — 2026-12-12**
+>
+> FileStream uses a per-stream WAL for chunk snapshots. The WAL remains a local persistence component owned and coordinated by the storage lifecycle.
+>
+> **ADR-0006.001 — Version 1.0 — 2026-11-29**
+>
+> Initial proposal for per-database WAL files, append-only transaction records, UUIDv7 identifiers, and startup recovery.
+
 ### ADR 0006.002: WAL Format
 
-The WAL will use a custom line-oriented text format.
+The WAL uses a custom line-oriented text format. Each record contains an
+operation timestamp, consumer type, action, target path, and associated data.
 
-Each record contains four fields:
+| Field         | Description                      |
+| ------------- | -------------------------------- |
+| Timestamp     | Unix timestamp in milliseconds   |
+| Consumer type | Component responsible for replay |
+| Action        | `CREATE`, `UPDATE`, or `DELETE`  |
+| Target path   | Affected storage path            |
+| Data          | Associated operation data        |
 
-| Field          | Description                    |
-| -------------- | ------------------------------ |
-| Timestamp      | Unix timestamp in milliseconds |
-| Transaction ID | Unique transaction identifier  |
-| Operation      | Operation type                 |
-| Data           | Plain-text operation data      |
-
-Every WAL file begins with a version header:
+Every WAL file begins with a version header containing the format version and
+commit identifier:
 
 ```text
-MARKDB-WAL: v1
+MARKDB-WAL | v1 | <commit-id>
 ```
+
+> **ADR-0006.002 — Version 1.1 — 2026-12-12**
+>
+> The WAL format is generic rather than transaction-specific. It is an append-only operation log containing an operation timestamp, consumer type, action, target path, and associated data.
+>
+> WAL headers use `MARKDB-WAL | v1 | <commit-id>` and contain neither a physical file size nor a header creation timestamp. WAL records retain their own Unix timestamp in milliseconds.
+>
+> Supported actions are `CREATE`, `UPDATE`, and `DELETE`. Consumers interpret the `type` field and own recovery replay. The WAL implementation owns header and record parsing, appending, reader lifecycle, and cleanup.
 
 ### ADR 0006.003: Write and Commit Process
 
@@ -72,6 +89,10 @@ During startup, MarkDB scans WAL files and compares transaction IDs with the cor
 - Non-matching IDs mean that the prepared transaction must be replayed.
 - Incomplete or corrupted transactions must be reported and preserved.
 - Recovery must complete before an affected database becomes available.
+
+> **ADR-0006.004 — Version 1.1 — 2026-12-12**
+>
+> FileStream replays chunk operations during initialization. Incomplete or corrupted WAL data must be reported and preserved; invalid WAL files must not be silently discarded.
 
 ### ADR 0006.005: Synchronization Policy
 
@@ -97,17 +118,3 @@ WAL persistence adds storage complexity and requires commit tracking, but provid
 
 - [RFC 9562: UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html)
 - [Obsidian Sync Settings](https://obsidian.md/help/sync/settings)
-
-## Version History
-
-Initial proposal for per-database WAL files, append-only transaction records, UUIDv7 identifiers, and startup recovery.
-
-> The WAL format is now generic rather than transaction-specific. It is an append-only operation log containing an operation timestamp, consumer type, action, target path, and associated data.
->
-> WAL headers use `MARKDB-WAL | v1 | <commit-id>` and contain neither a physical file size nor a header creation timestamp. WAL records retain their own Unix timestamp in milliseconds.
->
-> Supported actions are `CREATE`, `UPDATE`, and `DELETE`. Consumers interpret the `type` field and own recovery replay. The WAL implementation owns header and record parsing, appending, reader lifecycle, and cleanup.
->
-> FileStream uses a per-stream WAL for chunk snapshots and replays chunk operations during initialization. IndexManager loads `index.md` only and does not scan or replay WAL records. Named index additions are recorded before memory mutation, while physical index snapshots are published by `saveIndex()` with the active WAL commit ID.
->
-> Incomplete or corrupted WAL data must be reported and preserved. Invalid WAL files must not be silently discarded.

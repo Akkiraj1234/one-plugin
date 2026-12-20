@@ -55,18 +55,26 @@ commented out. TypeScript reports this mismatch. The architecture describes the
 intended ownership boundary; resolving the implementation mismatch requires a
 separate source change.
 
-`FileStream` exposes logical UTF-8 byte offsets over physical chunk files. The
-chunk, index, and WAL components are implementation layers used to represent
-and persist that stream; application code should not depend on their file
-layout. The current `FileStream.initialize()` constructs the WAL and loads the
-physical index, but its recovery call is disabled in source. Automatic WAL
-replay is therefore not a current runtime guarantee.
+`FileStream` exposes logical UTF-8 byte offsets over physical chunk files. Its
+read path assembles application bytes across physical chunks and follows the
+reserved chunk link marker supplied by the FileStream design. The marker is a
+storage transition, not application data or EOF. The chunk, index, and WAL
+components are implementation layers used to represent and persist that
+stream; application code should not depend on their file layout. See the
+[FileStream ADR](../adr/0005-filestream-architecture-and-chunk-based-storage.md)
+for the complete marker, position, UTF-8, shift, and EOF decisions.
+
+The source also declares lower-level write methods, but their implementation
+is unfinished. Direct FileStream writes and marker relocation are not current
+application contracts. The current `FileStream.initialize()` constructs the
+WAL and loads the physical index, but its recovery call is disabled in source.
+Automatic WAL replay is therefore not a current runtime guarantee.
 
 ## Storage components
 
 | Component | Current responsibility |
 | --- | --- |
-| `FileStream` | Reads and writes logical text using UTF-8 byte positions over the stored chunks. |
+| `FileStream` | Reads logical text using UTF-8 byte positions over stored chunks; lower-level writes remain unfinished. |
 | `ChunkManager` | Tracks physical chunk ordering and chunk-level storage operations. |
 | `IndexManager` | Loads and publishes the current line-oriented file index and validates its entries. |
 | `WAL` | Provides WAL creation, append, read, and cleanup primitives for storage consumers. |

@@ -32,7 +32,6 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
 - [Alternatives Considered](#alternatives-considered)
 - [Consequences](#consequences)
 - [Related ADRs](#related-adrs)
-- [Version History](#version-history)
 
 ## Context
 
@@ -59,6 +58,10 @@ The File Index is mandatory for FileStream. Application indexes are optional.
 
 Applications must never access or modify the File Index directly.
 
+> **ADR-0007.001 — Version 1.0 — 2026-11-29**
+>
+> Initial proposal defining separate index layers, B+ Tree-based file indexing, application indexes, lazy loading, logical file editing, and coordinated index persistence.
+
 ### ADR 0007.002: File Index and B+ Tree
 
 FileStream will use a B+ Tree for its physical File Index.
@@ -75,6 +78,8 @@ When a chunk changes size, FileStream updates the affected leaf and its ancestor
 
 The B+ Tree will use the custom FileStream storage format defined in ADR 0005, not JSON.
 
+> **ADR-0007.002 — Version 1.1 — 2026-12-12**
+>
 > The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
 >
 > `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.
@@ -217,17 +222,3 @@ The exact stream API and chunk redistribution algorithms will be defined during 
 - [ADR 0004: MarkDB Architecture and Database Management Strategy](./0004-markdb-architecture-and-persistence-strategy.md)
 - [ADR 0005: FileStream Architecture and Chunk-Based Storage](./0005-filestream-architecture-and-chunk-based-storage.md)
 - [ADR 0006: MarkDB Write-Ahead Logging and Recovery Strategy](./0006-markdb-write-ahead-logging-and-recovery-strategy.md)
-
-## Version History
-
-Initial proposal defining separate index layers, B+ Tree-based file indexing, application indexes, lazy loading, logical file editing, and coordinated index persistence.
-
-> The implemented File Index is a flat, line-oriented named-index snapshot rather than a B+ Tree.
->
-> `IndexManager` maintains a primary map from index name to `{ chunkId, offset }` and a reverse map from chunk ID to index names. It loads only `index.md`, validates the `FILESTREAM-INDEX | v1 | <commit-id>` header and escaped entries, and does not read or replay the WAL.
->
-> `addIndex()` appends a `filestream-index` `CREATE` record before mutating memory. Duplicate names and invalid positions are rejected. Append failure leaves the in-memory state unchanged. The physical index snapshot is written only by `saveIndex()` when dirty, using the active WAL commit ID in the size-less index header.
->
-> `getIndexes()` provides a defensive copy of the complete primary map for FileStream and other internal consumers. Application-defined indexes remain outside the current implementation.
->
-> The B+ Tree, application-index API, lazy application-index loading, and source revisions described in V0.1 remain planned work and are not currently active implementation claims.
