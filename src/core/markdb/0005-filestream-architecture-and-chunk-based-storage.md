@@ -278,3 +278,5 @@ The relationship between the following concepts requires further clarification:
 - Revisit its implementation when append and write operations are designed.
 
 This decision is intentionally deferred. No new EOF calculation or storage behavior is established by this section.
+
+- **Combining header and payload within the physical chunk size:** Currently, the header and payload are handled separately, and the payload uses the full `CHUNK_SIZE` capacity. In the future, FileStream should account for the serialized header size when calculating available payload capacity, ensuring that the combined header and payload fit within exactly `CHUNK_SIZE` bytes. This change is deferred and does not affect the current implementation.

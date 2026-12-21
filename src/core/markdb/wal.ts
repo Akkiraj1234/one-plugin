@@ -100,6 +100,7 @@ export interface WALReader {
  */
 export interface WAL {
     create(path: string, name: string): Promise<void>;
+    getCommitId(): string;
     append(record: Omit<WALRecord, 'time'>): Promise<void>;
     get(): Promise<WALReader>;
     close(): Promise<void>;
@@ -404,6 +405,7 @@ export class MarkDbWALReader implements WALReader {
 export class MarkDbWAL implements WAL {
     private filePath?: string;
     private closed = true;
+    private commitId: string = "";
 
     constructor(private readonly adapter: DataAdapter) { }
 
@@ -425,11 +427,11 @@ export class MarkDbWAL implements WAL {
         }
 
         const filePath = await this.validatePath(path, name);
-        const commitId = crypto.randomUUID();
+        this.commitId = crypto.randomUUID();
 
         const header = headerGenerator({
             version: MarkdbVersion,
-            commitId: commitId,
+            commitId: this.commitId,
         });
 
         try {
@@ -440,6 +442,23 @@ export class MarkDbWAL implements WAL {
 
         this.filePath = filePath;
         this.closed = false;
+    }
+
+    /**
+     * Returns the commit ID of the currently active WAL.
+     *
+     * The commit ID uniquely identifies the transaction associated with
+     * the WAL and is used when creating chunk file headers.
+     *
+     * @returns The commit ID of the active WAL.
+     * @throws {MarkDbError} If the WAL is not open or no commit ID is available.
+     */
+    getCommitId(): string {
+        if (this.closed || !this.commitId) {
+            throw MarkDbError.invalidState('WAL is not open.');
+        }
+
+        return this.commitId;
     }
 
     /**
@@ -509,6 +528,7 @@ export class MarkDbWAL implements WAL {
             throw MarkDbError.io('Failed to move WAL to trash.', error);
         }
 
+        this.commitId = "";
         this.closed = true;
         this.filePath = undefined;
     }
