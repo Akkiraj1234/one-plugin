@@ -99,13 +99,12 @@ provided by `ChunkManager`.
 The current marker is:
 
 ```ts
-const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x6c]);
+const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x63]);
 ```
 
-These four bytes are the UTF-8 encoding of the reserved character `\uFDD0l`.
-The marker is stored inside the physical file and consumes four bytes of its
-physical capacity. It is a storage-control marker, not application data, and
-must be recognized before application-level UTF-8 decoding.
+These four bytes are the reserved UTF-8 sequence `EF B7 90 63`. The marker is storage-control data, not application data.
+
+The current implementation keeps the serialized header separate from the payload. The payload may use the full 65,536-byte `CHUNK_SIZE`; the header is additional physical bytes. A future change may include the serialized header size in payload capacity and make the combined header and payload exactly 65,536 bytes, but that is deferred and not implemented here.
 
 The marker:
 

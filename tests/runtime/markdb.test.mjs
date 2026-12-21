@@ -62,7 +62,11 @@ class MemoryAdapter {
     }
     async readBinary(path) {
         const value = await this.read(path);
-        return value instanceof ArrayBuffer ? value : new TextEncoder().encode(value).buffer;
+        if (value instanceof ArrayBuffer) return value.slice(0);
+        if (ArrayBuffer.isView(value)) {
+            return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+        }
+        return new TextEncoder().encode(value).buffer;
     }
     async writeBinary(path, value) {
         if (this.failChunkWrite && path.includes('/chunks/')) {
@@ -148,8 +152,10 @@ test('FileStream workflow matches a byte-oriented reference stream across sequen
     await stream.append('\nlast line');
     expected += '\nlast line';
     await assertMatches();
+    await stream.flush();
 
     const persisted = new FileStream(adapter, 'OnePlugin/database/workflow');
+    console.error('DEBUG', [...adapter.files.entries()].filter(([path]) => path.includes('/chunks/')).map(([path, value]) => { const bytes = new Uint8Array(value); const headerEnd = bytes.indexOf(10) + 1; return [path, bytes.byteLength, headerEnd, [...bytes.slice(headerEnd, headerEnd + 8)], [...bytes.slice(-8)]]; }));
     assert.equal(await persisted.read(), expected);
 
     await persisted.write('');

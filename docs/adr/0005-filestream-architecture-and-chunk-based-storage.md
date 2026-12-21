@@ -26,7 +26,7 @@ For ADR conventions and the complete decision index, see the [ADR index](README.
 - [Decision](#decision)
     - [ADR 0005.001: Storage Format and File Visibility](#adr-0005001-storage-format-and-file-visibility)
     - [ADR 0005.002: Physical Chunk Header](#adr-0005002-physical-chunk-header)
-    - [ADR 0005.003: Logical Chunk Capacity](#adr-0005003-logical-chunk-capacity)
+    - [ADR 0005.003: Logical Chunk Capacity and Physical Size](#adr-0005003-logical-chunk-capacity-and-physical-size)
     - [ADR 0005.004: Byte-Based Stream Positions](#adr-0005004-byte-based-stream-positions)
     - [ADR 0005.005: Logical Chunk Management](#adr-0005005-logical-chunk-management)
     - [ADR 0005.006: Staged Write Operations](#adr-0005006-staged-write-operations)
@@ -86,11 +86,23 @@ validated.
 The header is managed and validated by FileStream. Header bytes are not part
 of the logical application byte stream.
 
-### ADR 0005.003: Logical Chunk Capacity
+### ADR 0005.003: Logical Chunk Capacity and Physical Size
 
-Each physical chunk has a fixed `CHUNK_SIZE` capacity of 65,536 bytes. The
-fixed capacity belongs to the physical chunk payload/addressing model; header
-bytes are separate from logical stream positions.
+The current implementation handles serialized headers and payloads separately.
+The payload may use the full `CHUNK_SIZE` capacity of 65,536 bytes. The header
+is stored before the payload and is not counted as part of the payload capacity
+in the current implementation.
+
+This task deliberately preserves that behavior. It is a deferred architectural
+decision whether the serialized header size should be included when calculating
+available payload capacity. In a future implementation, the combined header and
+payload should fit within exactly 65,536 physical bytes. That change must not
+be implemented here and must not change the current logical addressing model.
+
+Consequently, documentation must not claim that a current physical chunk file
+always has a fixed 65,536-byte total size. The logical chunk slot remains
+65,536 bytes, while the physical file size currently includes the separate
+header plus a payload of up to 65,536 bytes.
 
 The current logical address model uses fixed-size chunk slots:
 
@@ -148,10 +160,7 @@ files; it does not store or manage chunk ordering. Global offset resolution
 continues to use the fixed-size logical chunk-slot model. Complete global
 offset mapping across non-sequential physical traversal is deferred.
 
-The marker is the reserved byte sequence `[0xef, 0xb7, 0x90, 0x6c]`, the
-UTF-8 encoding of the reserved sequence U+FDD0 followed by ASCII `l`. It is
-storage-control data, not application data, and the current design supports
-at most one marker per physical file.
+The marker is the reserved byte sequence `[0xef, 0xb7, 0x90, 0x63]`, representing the reserved UTF-8 sequence `EF B7 90 63`. The marker is storage-control data, not application data, and the current design supports at most one marker per physical file.
 
 ### ADR 0005.006: Staged Write Operations
 

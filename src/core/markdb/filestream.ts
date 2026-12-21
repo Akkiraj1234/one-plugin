@@ -17,8 +17,10 @@ const DEFAULT_READ_CHARACTERS = DEFAULT_READ_SIZE;
 const EMPTY_SPACE_MARKER = 0x20;
 
 const CHUNK_LINK_MARKER = new Uint8Array([
-	0xEF, 0xB7, 0x90, 0x6C
+	0xEF, 0xB7, 0x90, 0x63
 ] as const);
+
+export { CHUNK_SIZE, CHUNK_LINK_MARKER };
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
@@ -87,7 +89,6 @@ export interface ReadBytesResult {
  *
  * Contains the available prefix and the number of bytes still required
  * to complete the UTF-8 character.
- *
  * This information is used to fetch and validate the missing bytes
  * from the logical stream.
  *
@@ -391,7 +392,7 @@ function inspectChunkLinkMarker(data: Uint8Array): number | null {
  * @param bytes - The byte array to encode.
  * @returns The Base64-encoded representation of the bytes.
  */
-function encodeBytes(bytes: Uint8Array): string {
+export function encodeBytes(bytes: Uint8Array): string {
 	let binary = "";
 
 	for (let i = 0; i < bytes.length; i++) {
@@ -411,7 +412,19 @@ function encodeBytes(bytes: Uint8Array): string {
  * @returns The decoded byte array.
  * @throws {MarkDbError} If the provided string is not valid Base64 data.
  */
-function decodeBytes(value: string): Uint8Array {
+export function decodeBytes(value: string): Uint8Array {
+	if (typeof value !== "string") {
+		throw MarkDbError.corruptedData("Invalid WAL chunk data.");
+	}
+
+	if (
+		value.length % 4 !== 0 ||
+		!/^[A-Za-z0-9+/]*={0,2}$/.test(value) ||
+		(value.includes("=") && !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value))
+	) {
+		throw MarkDbError.corruptedData("Invalid WAL chunk data.");
+	}
+
 	let binary: string;
 
 	try {
@@ -421,9 +434,12 @@ function decodeBytes(value: string): Uint8Array {
 	}
 
 	const bytes = new Uint8Array(binary.length);
-
 	for (let i = 0; i < binary.length; i++) {
 		bytes[i] = binary.charCodeAt(i);
+	}
+
+	if (encodeBytes(bytes) !== value) {
+		throw MarkDbError.corruptedData("Invalid WAL chunk data.");
 	}
 
 	return bytes;
@@ -596,6 +612,181 @@ export class FileStream {
 			await this.indexManager.loadIndex();
 			this.initialized = true;
 		});
+	}
+
+	/**
+	 * Collects the application bytes in physical chunk order.
+	 *
+	 * This compatibility helper is used by the legacy text-facing FileStream
+	 * methods. It follows storage markers and never exposes marker or reserved
+	 * bytes to callers.
+	 *
+	 * The caller must already hold the FileStream mutex.
+	 */
+	private async collectApplicationBytesLocked(): Promise<Uint8Array> {
+		const parts: Uint8Array[] = [];
+		let totalLength = 0;
+
+		for (let index = 0; index < this.chunkManager.length; index++) {
+			const chunkId = this.chunkManager.get_id_at(index);
+			if (chunkId === null) {
+				throw MarkDbError.corruptedData("Missing chunk during traversal.");
+			}
+
+			const payload = await this.getChunkPayload(chunkId);
+			const markerOffset = inspectChunkLinkMarker(payload);
+			const part = markerOffset === null
+				? payload
+				: payload.subarray(0, markerOffset);
+
+			if (!Number.isSafeInteger(totalLength + part.byteLength)) {
+				throw MarkDbError.invalidArgument("Stream exceeds the safe byte limit.");
+			}
+
+			parts.push(part);
+			totalLength += part.byteLength;
+		}
+
+		const result = new Uint8Array(totalLength);
+		let offset = 0;
+		for (const part of parts) {
+			result.set(part, offset);
+			offset += part.byteLength;
+		}
+		return result;
+	}
+
+	/**
+	 * Replaces the complete logical stream with staged physical chunks.
+	 *
+	 * The caller must already hold the FileStream mutex.
+	 */
+	private stageReplacementLocked(data: Uint8Array): void {
+		const existingIds = Array.from(
+			{ length: this.chunkManager.length },
+			(_, index) => this.chunkManager.get_id_at(index)!
+		);
+		const requiredChunks = data.byteLength === 0
+			? 0
+			: Math.ceil(data.byteLength / CHUNK_SIZE);
+		const ids = existingIds.slice(0, requiredChunks);
+		const nextManager = new ChunkManager(ids);
+
+		while (ids.length < requiredChunks) {
+			ids.push(nextManager.append());
+		}
+
+		const nextChunks = new Map<string, Uint8Array>();
+		for (let index = 0; index < ids.length; index++) {
+			const start = index * CHUNK_SIZE;
+			const end = Math.min(start + CHUNK_SIZE, data.byteLength);
+			const segment = data.subarray(start, end);
+			const hasNext = index < ids.length - 1;
+
+			if (!hasNext || segment.byteLength === CHUNK_SIZE) {
+				nextChunks.set(ids[index]!, segment.slice());
+				continue;
+			}
+
+			const payload = new Uint8Array(CHUNK_SIZE);
+			payload.fill(EMPTY_SPACE_MARKER);
+			payload.set(segment);
+			payload.set(CHUNK_LINK_MARKER, segment.byteLength);
+			nextChunks.set(ids[index]!, payload);
+		}
+
+		this.pendingChunks.clear();
+		this.pendingDeletes.clear();
+		this.chunkCache.clear();
+
+		for (const [chunkId, payload] of nextChunks) {
+			this.pendingChunks.set(chunkId, payload);
+			this.chunkCache.set(chunkId, payload.slice());
+		}
+		for (const chunkId of existingIds.slice(requiredChunks)) {
+			this.pendingDeletes.add(chunkId);
+		}
+
+		this.chunkManager = nextManager;
+	}
+
+	/**
+	 * Reads text using the legacy FileStream API.
+	 *
+	 * Positions and lengths are UTF-8 byte offsets, matching the MarkDB
+	 * application contract. The complete range is decoded only after it has
+	 * been assembled, so a character cannot be split silently.
+	 */
+	async read(position: number = 0, length?: number): Promise<string> {
+		if (!Number.isSafeInteger(position) || position < 0) {
+			throw MarkDbError.invalidArgument("Invalid stream offset.");
+		}
+		if (length !== undefined && (!Number.isSafeInteger(length) || length < 0)) {
+			throw MarkDbError.invalidArgument("Length must be a non-negative safe integer.");
+		}
+
+		await this.initialize();
+		return this.mutex.runExclusive(async () => {
+			const bytes = await this.collectApplicationBytesLocked();
+			if (position > bytes.byteLength) {
+				throw MarkDbError.invalidArgument("Invalid stream offset.");
+			}
+			const end = length === undefined
+				? bytes.byteLength
+				: Math.min(position + length, bytes.byteLength);
+
+			try {
+				return decoder.decode(bytes.subarray(position, end));
+			} catch {
+				throw MarkDbError.invalidArgument("Requested range splits a UTF-8 character.");
+			}
+		});
+	}
+
+	/** Returns the number of application bytes currently staged or persisted. */
+	async getOffset(): Promise<number> {
+		await this.initialize();
+		return this.mutex.runExclusive(async () =>
+			(await this.collectApplicationBytesLocked()).byteLength
+		);
+	}
+
+	/**
+	 * Writes either a complete stream or an overwrite at a byte offset.
+	 */
+	async write(value: string): Promise<void>;
+	async write(position: number, value: string): Promise<void>;
+	async write(positionOrValue: number | string, value?: string): Promise<void> {
+		if (typeof positionOrValue === "string") {
+			if (value !== undefined) {
+				throw MarkDbError.invalidArgument("Invalid write arguments.");
+			}
+			if (positionOrValue.length === 0) {
+				await this.initialize();
+				await this.mutex.runExclusive(async () => {
+					this.stageReplacementLocked(new Uint8Array(0));
+				});
+				await this.flush();
+				return;
+			}
+			await this.initialize();
+			await this.mutex.runExclusive(async () => {
+				this.stageReplacementLocked(encoder.encode(positionOrValue));
+			});
+			await this.flush();
+			return;
+		}
+
+		if (value === undefined) {
+			throw MarkDbError.invalidArgument("Missing write value.");
+		}
+		await this.writeString(positionOrValue, value, false);
+		await this.flush();
+	}
+
+	/** Inserts text at a byte offset using the legacy FileStream API. */
+	async shiftWrite(position: number, value: string): Promise<void> {
+		await this.writeString(position, value, true);
 	}
 
 	/**
@@ -1096,8 +1287,11 @@ export class FileStream {
 	 * pendingChunks contains the complete payload and does not account for
 	 * pending deletions or merging partial modifications with persisted data.
 	 */
-	// TODO: implemnet this
 	private async getChunkPayload(chunkId: string): Promise<Uint8Array> {
+		if (this.pendingDeletes.has(chunkId) && !this.pendingChunks.has(chunkId)) {
+			throw MarkDbError.corruptedData(`Chunk is pending deletion: ${chunkId}`);
+		}
+
 		return (
 			this.pendingChunks.get(chunkId) ??
 			this.chunkCache.get(chunkId) ??
@@ -1433,29 +1627,33 @@ export class FileStream {
 	}
 
 	private async writeChunk(chunkId: string, data: Uint8Array, commitId: string): Promise<void> {
-		const path = `${this.chunksPath}/${chunkId}.md`;
+		if (!(data instanceof Uint8Array)) {
+			throw MarkDbError.invalidArgument("Chunk data must be a Uint8Array.");
+		}
 
-		try {
-			if (!(await this.adapter.exists(path))) {
-				throw MarkDbError.corruptedData(`Missing chunk: ${chunkId}`);
-			}
-		} catch (error) {
-			if (error instanceof MarkDbError) throw error;
-			throw MarkDbError.io(`Failed to check chunk "${chunkId}".`, error);
+		if (!chunkId || chunkId.includes("/") || chunkId.includes("\\") || chunkId.includes("\0") || chunkId === "." || chunkId === "..") {
+			throw MarkDbError.invalidArgument("Invalid chunk ID.");
+		}
+
+		if (!commitId) {
+			throw MarkDbError.invalidArgument("Invalid WAL commit ID.");
 		}
 
 		if (data.byteLength > CHUNK_SIZE) {
 			throw MarkDbError.invalidArgument(`Chunk data cannot exceed ${CHUNK_SIZE} bytes.`);
 		}
 
-		// Validate UTF-8 while allowing a character to continue into the next chunk.
-		inspectUtf8Range(data);
+		inspectChunkLinkMarker(data);
+		// UTF-8 validation is deliberately deferred until logical bytes from
+		// adjacent chunks have been assembled. A payload may begin or end with
+		// part of a character at a physical boundary.
+
+		const path = `${this.chunksPath}/${chunkId}.md`;
 
 		try {
 			let fileSize = data.byteLength;
 			let headerBytes: Uint8Array;
 
-			// Header size depends on the number of digits in fileSize.
 			while (true) {
 				const header = FileHeader.create(
 					HEADER_NAMES.CHUNK,
@@ -1470,15 +1668,14 @@ export class FileStream {
 				fileSize = nextFileSize;
 			}
 
-			const fileBytes = new Uint8Array(
-				headerBytes!.byteLength + data.byteLength
-			);
-
+			const fileBytes = new Uint8Array(headerBytes!.byteLength + data.byteLength);
 			fileBytes.set(headerBytes!);
 			fileBytes.set(data, headerBytes!.byteLength);
 
-			await this.adapter.writeBinary(path, fileBytes.buffer as ArrayBuffer);
-
+			await this.adapter.writeBinary(path, fileBytes.buffer.slice(
+				fileBytes.byteOffset,
+				fileBytes.byteOffset + fileBytes.byteLength
+			));
 		} catch (error) {
 			if (error instanceof MarkDbError) throw error;
 			throw MarkDbError.io(`Failed to write chunk "${chunkId}".`, error);
@@ -2019,91 +2216,89 @@ export class FileStream {
 	 */
 	async append(data: string): Promise<void> {
 		if (typeof data !== "string") {
-			throw MarkDbError.invalidArgument(
-				"Data must be a string."
-			);
+			throw MarkDbError.invalidArgument("Data must be a string.");
 		}
 
 		const bytes = encoder.encode(data);
-
 		if (bytes.byteLength === 0) return;
 
 		await this.initialize();
 
 		await this.mutex.runExclusive(async () => {
-			const previousManager = this.chunkManager;
-			let createdId: string | null = null;
+			const managerIds = Array.from(
+				{ length: this.chunkManager.length },
+				(_, index) => this.chunkManager.get_id_at(index)!
+			);
+			const previousManager = new ChunkManager(managerIds);
+			const previousPendingChunks = new Map<string, Uint8Array>();
 
-			let cursor: ChunkIndex;
+			for (const [chunkId, payload] of this.pendingChunks) {
+				previousPendingChunks.set(chunkId, payload.slice());
+			}
 
-			if (this.chunkManager.length === 0) {
-				// Create the first physical chunk.
-				createdId = this.chunkManager.append();
-
-				this.pendingChunks.set(
-					createdId,
-					new Uint8Array(0)
-				);
-
-				cursor = {
-					chunkId: createdId,
-					offset: 0
-				};
-			} else {
-				const lastId = this.chunkManager.get_id_at(
-					this.chunkManager.length - 1
-				);
-
-				if (lastId === null) {
-					throw MarkDbError.corruptedData(
-						"Missing final chunk."
-					);
-				}
-
-				const payload = await this.getChunkPayload(lastId);
-
-				if (payload.byteLength > CHUNK_SIZE) {
-					throw MarkDbError.corruptedData(
-						"Final chunk exceeds its capacity."
-					);
-				}
-
-				if (inspectChunkLinkMarker(payload) !== null) {
-					throw MarkDbError.corruptedData(
-						"Final chunk contains a link marker without a following chunk."
-					);
-				}
-
-				if (payload.byteLength === CHUNK_SIZE) {
-					// The final chunk is full. Start a new physical chunk.
-					createdId = this.chunkManager.append();
-
-					this.pendingChunks.set(
-						createdId,
-						new Uint8Array(0)
-					);
-
-					cursor = {
-						chunkId: createdId,
-						offset: 0
-					};
-				} else {
-					cursor = {
-						chunkId: lastId,
-						offset: payload.byteLength
-					};
+			const previousPendingDeletes = new Set(this.pendingDeletes);
+			const previousCacheEntries: [string, Uint8Array][] = [];
+			for (const [chunkId, payload] of this.chunkCache.entries()) {
+				if (typeof chunkId === "string" && payload !== undefined) {
+					previousCacheEntries.push([chunkId, payload.slice()]);
 				}
 			}
 
 			try {
-				await this.insertRawBytesLocked(cursor, bytes);
-			} catch (error) {
-				// Restore the original ordering if insertion fails.
-				if (createdId !== null) {
-					this.chunkManager = previousManager;
-					this.pendingChunks.delete(createdId);
+				let cursor: ChunkIndex;
+
+				if (this.chunkManager.length === 0) {
+					const createdId = this.chunkManager.append();
+					this.pendingChunks.set(createdId, new Uint8Array(0));
+					cursor = { chunkId: createdId, offset: 0 };
+				} else {
+					const lastId = this.chunkManager.get_id_at(
+						this.chunkManager.length - 1
+					);
+
+					if (lastId === null) {
+						throw MarkDbError.corruptedData("Missing final chunk.");
+					}
+
+					if (this.pendingDeletes.has(lastId) && !this.pendingChunks.has(lastId)) {
+						throw MarkDbError.corruptedData("Final chunk is pending deletion.");
+					}
+
+					const payload = await this.getChunkPayload(lastId);
+					if (payload.byteLength > CHUNK_SIZE) {
+						throw MarkDbError.corruptedData("Final chunk exceeds its capacity.");
+					}
+
+					if (inspectChunkLinkMarker(payload) !== null) {
+						throw MarkDbError.corruptedData(
+							"Final chunk contains a link marker without a following chunk."
+						);
+					}
+
+					if (payload.byteLength === CHUNK_SIZE) {
+						const createdId = this.chunkManager.append();
+						this.pendingChunks.set(createdId, new Uint8Array(0));
+						cursor = { chunkId: createdId, offset: 0 };
+					} else {
+						cursor = { chunkId: lastId, offset: payload.byteLength };
+					}
 				}
 
+				await this.insertRawBytesLocked(cursor, bytes);
+			} catch (error) {
+				this.chunkManager = previousManager;
+				this.pendingChunks.clear();
+				for (const [chunkId, payload] of previousPendingChunks) {
+					this.pendingChunks.set(chunkId, payload);
+				}
+				this.pendingDeletes.clear();
+				for (const chunkId of previousPendingDeletes) {
+					this.pendingDeletes.add(chunkId);
+				}
+				this.chunkCache.clear();
+				for (const [chunkId, payload] of previousCacheEntries) {
+					this.chunkCache.set(chunkId, payload);
+				}
 				throw error;
 			}
 		});
@@ -2122,30 +2317,27 @@ export class FileStream {
 		await this.initialize();
 
 		await this.mutex.runExclusive(async () => {
-			if (
-				this.pendingChunks.size === 0 &&
-				this.pendingDeletes.size === 0
-			) {
+			if (this.pendingChunks.size === 0 && this.pendingDeletes.size === 0) {
 				return;
 			}
 
-			// Recover an interrupted previous transaction first.
 			if (await this.adapter.exists(this.walPath)) {
 				await this.recover();
+				this.wal = new MarkDbWAL(this.adapter);
 			}
 
-			await this.wal.create(
-				`${this.root}/.wal`,
-				"filestream"
-			);
+			try {
+				await this.wal.create(`${this.root}/.wal`, "filestream");
+			} catch (error) {
+				if (error instanceof MarkDbError) throw error;
+				throw MarkDbError.io("Failed to create FileStream WAL.", error);
+			}
 
 			try {
 				const commitId = this.wal.getCommitId();
 
-				// Record all chunk updates before touching physical files.
 				for (const [chunkId, payload] of this.pendingChunks) {
 					const path = `${this.chunksPath}/${chunkId}.md`;
-
 					const exists = await this.adapter.exists(path);
 
 					await this.wal.append({
@@ -2156,7 +2348,6 @@ export class FileStream {
 					});
 				}
 
-				// Record deletions.
 				for (const chunkId of this.pendingDeletes) {
 					if (this.pendingChunks.has(chunkId)) continue;
 
@@ -2168,46 +2359,27 @@ export class FileStream {
 					});
 				}
 
-				// Apply chunk updates.
 				for (const [chunkId, payload] of this.pendingChunks) {
-					await this.writeChunk(
-						chunkId,
-						payload,
-						commitId
-					);
+					await this.writeChunk(chunkId, payload, commitId);
+					this.chunkCache.set(chunkId, payload.slice());
 				}
 
-				// Apply deletions.
 				for (const chunkId of this.pendingDeletes) {
 					if (this.pendingChunks.has(chunkId)) continue;
 
 					const path = `${this.chunksPath}/${chunkId}.md`;
-
 					if (await this.adapter.exists(path)) {
 						await this.adapter.remove(path);
 					}
-
 					this.chunkCache.delete(chunkId);
 				}
 
-				// Only clear pending state after successful persistence.
 				await this.wal.close();
-
 				this.pendingChunks.clear();
 				this.pendingDeletes.clear();
-
 			} catch (error) {
-				// Keep the WAL on disk for recovery.
-				this.wal = new MarkDbWAL(this.adapter);
-
-				if (error instanceof MarkDbError) {
-					throw error;
-				}
-
-				throw MarkDbError.io(
-					"Failed to flush FileStream.",
-					error
-				);
+				if (error instanceof MarkDbError) throw error;
+				throw MarkDbError.io("Failed to flush FileStream.", error);
 			}
 		});
 	}
@@ -2225,43 +2397,38 @@ export class FileStream {
 	 * @throws {MarkDbError} If the WAL is corrupted or recovery fails.
 	 */
 	private async recover(): Promise<void> {
-		if (!(await this.adapter.exists(this.walPath))) {
-			return;
+		let walExists = false;
+		try {
+			walExists = await this.adapter.exists(this.walPath);
+		} catch (error) {
+			throw MarkDbError.recoveryFailed("Failed to check for FileStream WAL.", error);
 		}
+
+		if (!walExists) return;
 
 		const reader = new MarkDbWALReader(this.adapter);
 
 		try {
 			await reader.load(this.walPath);
-
 			const commitId = reader.getHeader().commitId;
 
 			if (!commitId) {
-				throw MarkDbError.corruptedData(
-					"Missing commit ID in WAL header."
-				);
+				throw MarkDbError.corruptedData("Missing commit ID in WAL header.");
 			}
 
 			const records = await reader.read();
 
 			for (const record of records) {
 				if (record.type !== "FILESTREAM_CHUNK") {
-					continue;
+					throw MarkDbError.corruptedData("Invalid WAL record type.");
 				}
 
 				const chunkId = record.path;
-
 				if (
-					!chunkId ||
-					chunkId === "." ||
-					chunkId === ".." ||
-					chunkId.includes("/") ||
-					chunkId.includes("\\") ||
-					chunkId.includes("\0")
+					!chunkId || chunkId === "." || chunkId === ".." ||
+					chunkId.includes("/") || chunkId.includes("\\") || chunkId.includes("\0")
 				) {
-					throw MarkDbError.corruptedData(
-						"Invalid chunk ID in WAL."
-					);
+					throw MarkDbError.corruptedData("Invalid chunk ID in WAL.");
 				}
 
 				const path = `${this.chunksPath}/${chunkId}.md`;
@@ -2270,49 +2437,41 @@ export class FileStream {
 					if (await this.adapter.exists(path)) {
 						await this.adapter.remove(path);
 					}
-
+					this.chunkCache.delete(chunkId);
 					continue;
 				}
 
-				if (
-					record.action !== "CREATE" &&
-					record.action !== "UPDATE"
-				) {
-					throw MarkDbError.corruptedData(
-						"Invalid FileStream WAL action."
-					);
+				if (record.action !== "CREATE" && record.action !== "UPDATE") {
+					throw MarkDbError.corruptedData("Invalid FileStream WAL action.");
+				}
+
+				if (record.action === "UPDATE" && !(await this.adapter.exists(path))) {
+					throw MarkDbError.corruptedData(`Missing target chunk for WAL UPDATE: ${chunkId}`);
 				}
 
 				const payload = decodeBytes(record.data);
-
-				await this.writeChunk(
-					chunkId,
-					payload,
-					commitId
-				);
+				await this.writeChunk(chunkId, payload, commitId);
+				this.chunkCache.set(chunkId, payload.slice());
 			}
 
-			// Rebuild the in-memory chunk ordering after replay.
-			const chunkIds = await this.getAllChunksIds(
-				this.chunksPath
-			);
-
+			const chunkIds = await this.getAllChunksIds(this.chunksPath);
 			this.chunkManager = new ChunkManager(chunkIds);
 
-			// Discard the WAL only after recovery has fully succeeded.
 			await reader.discard();
-
 		} catch (error) {
-			if (error instanceof MarkDbError) {
-				throw error;
+			try {
+				await reader.close();
+			} catch {
+				// Keep the original recovery error and preserve the WAL.
 			}
 
-			throw MarkDbError.recoveryFailed(
-				"Failed to recover FileStream.",
-				error
-			);
-		} finally {
-			await reader.close();
+			if (error instanceof MarkDbError) {
+				throw error.code === "RECOVERY_FAILED"
+					? error
+					: MarkDbError.recoveryFailed(error.message, error);
+			}
+
+			throw MarkDbError.recoveryFailed("Failed to recover FileStream from WAL.", error);
 		}
 	}
 }

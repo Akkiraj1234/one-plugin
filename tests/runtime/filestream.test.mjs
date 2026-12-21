@@ -25,6 +25,10 @@ const { FileStream } = await jiti.import(
     resolve(projectRoot, "src/core/markdb/filestream.ts")
 );
 
+const { encodeBytes, decodeBytes } = await jiti.import(
+    resolve(projectRoot, "src/core/markdb/filestream.ts")
+);
+
 const { FileHeader, HEADER_NAMES } = await jiti.import(
     resolve(projectRoot, "src/core/markdb/utils.ts")
 );
@@ -38,7 +42,7 @@ const { MarkdbVersion } = await jiti.import(
 );
 
 const CHUNK_SIZE = 65_536;
-const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x6c]);
+const CHUNK_LINK_MARKER = new Uint8Array([0xef, 0xb7, 0x90, 0x63]);
 const EMPTY_SPACE_MARKER = 0x20;
 
 const encoder = new TextEncoder();
@@ -147,6 +151,15 @@ class MemoryDataAdapter {
 
     async trashLocal() {
         this.record("trashLocal");
+        for (const path of [...this.files.keys()]) {
+            if (path.endsWith(".wal")) this.files.delete(path);
+        }
+    }
+
+    async writeBinary(path, data) {
+        this.record("writeBinary");
+        const bytes = new Uint8Array(data);
+        this.files.set(path, bytes.slice());
     }
 }
 
@@ -1192,6 +1205,106 @@ test("readBytes should reject Infinity length", async () => {
 });
 
 // ---------------------------------------------------------------------------
+// Encoding, append, flush, and recovery
+// ---------------------------------------------------------------------------
+
+test("encodeBytes/decodeBytes round-trip byte arrays", () => {
+    const samples = [
+        new Uint8Array(),
+        new Uint8Array([0]),
+        encoder.encode("ASCII"),
+        encoder.encode("¢€😀"),
+        new Uint8Array(Array.from({ length: 256 }, (_, index) => index)),
+        new Uint8Array(CHUNK_SIZE).fill(0xab),
+    ];
+
+    for (const bytes of samples) {
+        assert.deepEqual(decodeBytes(encodeBytes(bytes)), bytes);
+    }
+
+    for (const invalid of ["%%%", "A", "AB=C", "====", "aGVs bG8="]) {
+        assert.throws(() => decodeBytes(invalid), (error) => assertMarkDbCode(error, "CORRUPTED_DATA"));
+    }
+});
+
+test("append stages UTF-8 data and flush persists exact bytes", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "append-db");
+
+    await stream.initialize();
+    await stream.append("Hello");
+    await stream.append(" World 😀");
+
+    assert.equal(internal(stream).pendingChunks.size, 1);
+    assert.deepEqual(await stream.readBytes(0, 16).then((result) => result.bytes), encoder.encode("Hello World 😀"));
+
+    await stream.flush();
+
+    assert.equal(internal(stream).pendingChunks.size, 0);
+    const files = [...adapter.files.keys()].filter((path) => path.includes("/chunks/") && path.endsWith(".md"));
+    assert.equal(files.length, 1);
+
+    const reopened = new FileStream(adapter, "append-db");
+    await reopened.initialize();
+    assert.deepEqual(await reopened.readBytes(0, 16).then((result) => result.bytes), encoder.encode("Hello World 😀"));
+});
+
+test("append creates a new chunk after a full chunk and preserves both chunks", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "large-append-db");
+    await stream.initialize();
+
+    await stream.append("A".repeat(CHUNK_SIZE));
+    await stream.append("tail");
+    await stream.flush();
+
+    assert.equal(internal(stream).chunkManager.length, 2);
+
+    const reopened = new FileStream(adapter, "large-append-db");
+    await reopened.initialize();
+    const actual = await reopened.readBytes(0, CHUNK_SIZE + 4).then((result) => result.bytes);
+    assert.deepEqual(actual, encoder.encode("A".repeat(CHUNK_SIZE) + "tail"));
+});
+
+test("writeChunk creates and updates physical chunk files", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("write-db");
+    adapter.directories.add("write-db/chunks");
+    const stream = new FileStream(adapter, "write-db");
+    await stream.initialize();
+
+    await internal(stream).writeChunk("chunk-a", encoder.encode("abc"), "commit-a");
+
+    const first = new Uint8Array(await adapter.readBinary("write-db/chunks/chunk-a.md"));
+    assert.ok(first.byteLength > 3);
+
+    await internal(stream).writeChunk("chunk-a", encoder.encode("xyz"), "commit-b");
+    const second = new Uint8Array(await adapter.readBinary("write-db/chunks/chunk-a.md"));
+    assert.ok(decoder.decode(second).includes("xyz"));
+
+    const payload = await internal(stream).readChunk("chunk-a");
+    assert.deepEqual(payload, encoder.encode("xyz"));
+});
+
+test("marker is exact and is excluded from application reads", async () => {
+    const adapter = new MemoryDataAdapter();
+    const first = concatBytes(
+        encoder.encode("left"),
+        CHUNK_LINK_MARKER,
+        new Uint8Array([EMPTY_SPACE_MARKER]),
+    );
+
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: first },
+        { id: "0002", payload: encoder.encode("right") },
+    ], { adapter });
+
+    assert.deepEqual([...CHUNK_LINK_MARKER], [0xef, 0xb7, 0x90, 0x63]);
+    const result = await stream.readBytes(0, 9);
+    assert.deepEqual(result.bytes, encoder.encode("leftright"));
+});
+
+// ---------------------------------------------------------------------------
 // getContinuationLocked
 // ---------------------------------------------------------------------------
 
@@ -1347,19 +1460,16 @@ test("readString reads a character crossing a batch boundary", async () => {
 
 test("readString returns an empty string for zero characters", async () => {
     const { stream } = await createInitializedStream();
-
     assert.equal(await stream.readString(0, 0), "");
 });
 
 test("readString returns an empty string for zero characters without resolving position", async () => {
     const { stream } = await createInitializedStream();
-
     assert.equal(await stream.readString(-1, 0), "");
 });
 
 test("readString returns an empty string for an empty stream", async () => {
     const { stream } = await createInitializedStream();
-
     assert.equal(await stream.readString(0, 2), "");
 });
 
@@ -1376,10 +1486,7 @@ test("readString rejects a starting position inside a UTF-8 character", async ()
         { id: "0001", payload: encoder.encode("😀") },
     ]);
 
-    await rejectsWithCode(
-        stream.readString(1, 1),
-        "INVALID_ARGUMENT",
-    );
+    await rejectsWithCode(stream.readString(1, 1), "INVALID_ARGUMENT");
 });
 
 test("readString rejects invalid UTF-8 data", async () => {
@@ -1387,10 +1494,7 @@ test("readString rejects invalid UTF-8 data", async () => {
         { id: "0001", payload: new Uint8Array([0xe2, 0x28, 0xa1]) },
     ]);
 
-    await rejectsWithCode(
-        stream.readString(0, 1),
-        "CORRUPTED_DATA",
-    );
+    await rejectsWithCode(stream.readString(0, 1), "CORRUPTED_DATA");
 });
 
 test("readString rejects invalid character counts", async (t) => {
@@ -1400,10 +1504,7 @@ test("readString rejects invalid character counts", async (t) => {
 
     for (const count of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
         await t.test(String(count), async () => {
-            await rejectsWithCode(
-                stream.readString(0, count),
-                "INVALID_ARGUMENT",
-            );
+            await rejectsWithCode(stream.readString(0, count), "INVALID_ARGUMENT");
         });
     }
 });
@@ -1429,7 +1530,6 @@ test("readString reads DEFAULT_READ_CHARACTERS by default", async () => {
 
 test("readString reads Unicode characters correctly from a byte offset", async () => {
     const text = "Hello 👋! 😀😁😂🤣😃😄😅😆😉😊 World 🚀";
-
     const bytes = encoder.encode(text);
 
     const { stream } = await createInitializedStream([
@@ -1437,7 +1537,6 @@ test("readString reads Unicode characters correctly from a byte offset", async (
     ]);
 
     const offset = encoder.encode("Hello 👋! ").length;
-
     const result = await stream.readString(offset, 10);
 
     assert.equal(result, "😀😁😂🤣😃😄😅😆😉😊");
@@ -1451,28 +1550,19 @@ test("getChunkPayload retries after a failed disk read", async () => {
 
     adapter.failNext("readBinary");
 
-    await rejectsWithCode(
-        internal(stream).getChunkPayload("0001"),
-        "IO_ERROR",
-    );
+    await rejectsWithCode(internal(stream).getChunkPayload("0001"), "IO_ERROR");
 
     const result = await internal(stream).getChunkPayload("0001");
-
     assert.equal(decoder.decode(result), "hello");
     assert.equal(adapter.calls.get("readBinary"), 2);
 });
 
 test("readBytes returns continuation for incomplete 2-byte UTF-8 characters", async () => {
     const payload = encoder.encode("A¢B");
-
-    const { stream } = await createInitializedStream([
-        { id: "0001", payload },
-    ]);
+    const { stream } = await createInitializedStream([{ id: "0001", payload }]);
 
     const result = await stream.readBytes(0, 2);
-
     assert.deepEqual([...result.bytes], [0x41, 0xc2]);
-
     assert.deepEqual([...result.continuation.bytes], [0xa2]);
     assert.equal(result.continuation.length, 1);
     assert.equal(result.continuation.remove_length, 1);
@@ -1480,15 +1570,10 @@ test("readBytes returns continuation for incomplete 2-byte UTF-8 characters", as
 
 test("readBytes returns continuation for incomplete 3-byte UTF-8 characters", async () => {
     const payload = encoder.encode("A€B");
-
-    const { stream } = await createInitializedStream([
-        { id: "0001", payload },
-    ]);
+    const { stream } = await createInitializedStream([{ id: "0001", payload }]);
 
     const result = await stream.readBytes(0, 2);
-
     assert.deepEqual([...result.bytes], [0x41, 0xe2]);
-
     assert.deepEqual([...result.continuation.bytes], [0x82, 0xac]);
     assert.equal(result.continuation.length, 2);
     assert.equal(result.continuation.remove_length, 1);
@@ -1497,7 +1582,6 @@ test("readBytes returns continuation for incomplete 3-byte UTF-8 characters", as
 test("readBytes completes a UTF-8 character across a chunk boundary", async () => {
     const first = new Uint8Array(CHUNK_SIZE);
     const second = new Uint8Array(CHUNK_SIZE);
-
     const emoji = encoder.encode("😀");
 
     first.set(emoji.subarray(0, 2), CHUNK_SIZE - 2);
@@ -1509,17 +1593,8 @@ test("readBytes completes a UTF-8 character across a chunk boundary", async () =
     ]);
 
     const result = await stream.readBytes(CHUNK_SIZE - 2, 2);
-
-    assert.deepEqual(
-        [...result.bytes],
-        [...emoji.subarray(0, 2)],
-    );
-
-    assert.deepEqual(
-        [...result.continuation.bytes],
-        [...emoji.subarray(2)],
-    );
-
+    assert.deepEqual([...result.bytes], [...emoji.subarray(0, 2)]);
+    assert.deepEqual([...result.continuation.bytes], [...emoji.subarray(2)]);
     assert.equal(result.continuation.length, 2);
     assert.equal(result.continuation.remove_length, 2);
 });
@@ -1530,7 +1605,6 @@ test("readBytes returns an empty result at logical EOF", async () => {
     ]);
 
     const result = await stream.readBytes(CHUNK_SIZE, 10);
-
     assert.deepEqual(result.bytes, new Uint8Array());
     assert.equal(result.continuation, null);
 });
@@ -1540,68 +1614,36 @@ test("readBytes rejects a position beyond logical EOF", async () => {
         { id: "0001", payload: encoder.encode("A") },
     ]);
 
-    await rejectsWithCode(
-        stream.readBytes(CHUNK_SIZE + 1, 1),
-        "INVALID_ARGUMENT",
-    );
+    await rejectsWithCode(stream.readBytes(CHUNK_SIZE + 1, 1), "INVALID_ARGUMENT");
 });
 
 test("readString rejects an incomplete UTF-8 character at logical EOF", async () => {
     const payload = new Uint8Array(CHUNK_SIZE);
     payload[CHUNK_SIZE - 1] = 0xe2;
 
-    const { stream } = await createInitializedStream([
-        { id: "0001", payload },
-    ]);
-
-    await rejectsWithCode(
-        stream.readString(CHUNK_SIZE - 1, 1),
-        "CORRUPTED_DATA",
-    );
+    const { stream } = await createInitializedStream([{ id: "0001", payload }]);
+    await rejectsWithCode(stream.readString(CHUNK_SIZE - 1, 1), "CORRUPTED_DATA");
 });
 
 test("getAllChunksIds returns an empty array for an empty directory", async () => {
     const { stream } = await createInitializedStream();
-
-    assert.deepEqual(
-        await internal(stream).getAllChunksIds(internal(stream).chunksPath),
-        [],
-    );
+    assert.deepEqual(await internal(stream).getAllChunksIds(internal(stream).chunksPath), []);
 });
 
 test("readString rejects corrupted UTF-8 at offset zero", async () => {
     const { stream } = await createInitializedStream([
-        {
-            id: "0001",
-            payload: new Uint8Array([0x80, 0x41]),
-        },
+        { id: "0001", payload: new Uint8Array([0x80, 0x41]) },
     ]);
 
-    await assert.rejects(
-        stream.readString(0, 2),
-        (error) => {
-            assert.ok(error instanceof MarkDbError);
-            assert.ok(
-                ["INVALID_ARGUMENT", "CORRUPTED_DATA"].includes(error.code),
-            );
-            return true;
-        },
-    );
+    await assert.rejects(stream.readString(0, 2), (error) => {
+        assert.ok(error instanceof MarkDbError);
+        assert.ok(["INVALID_ARGUMENT", "CORRUPTED_DATA"].includes(error.code));
+        return true;
+    });
 });
 // ---------------------------------------------------------------------------
 // Internal UTF-8 helper coverage
 // ---------------------------------------------------------------------------
 
-// The following helpers are module-private in filestream.ts:
-//
-// - utf8SequenceLength
-// - isUtf8ContinuationByte
-// - validateUtf8SequencePrefix
-// - inspectUtf8Range
-// - getUtf8ByteLengthForCodePoints
-//
 // Their valid and invalid behavior is exercised indirectly through
 // readBytes() and readString() above.
-//
-// Direct isolated unit tests require exporting these helpers or moving
-// them into a dedicated UTF-8 utility module.
