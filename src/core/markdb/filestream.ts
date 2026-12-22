@@ -345,10 +345,26 @@ function inspectChunkLinkMarker(data: Uint8Array): number | null {
 	let offset = data.indexOf(first);
 
 	while (offset !== -1) {
+		let matchedLength = 0;
+		while (
+			matchedLength < CHUNK_LINK_MARKER.length &&
+			data[offset + matchedLength] === CHUNK_LINK_MARKER[matchedLength]
+		) {
+			matchedLength++;
+		}
+
 		if (
-			data[offset + 1] === CHUNK_LINK_MARKER[1] &&
-			data[offset + 2] === CHUNK_LINK_MARKER[2] &&
-			data[offset + 3] === CHUNK_LINK_MARKER[3]
+			matchedLength > 0 &&
+			matchedLength < CHUNK_LINK_MARKER.length &&
+			offset + matchedLength === data.length
+		) {
+			throw MarkDbError.corruptedData(
+				"Truncated chunk link marker."
+			);
+		}
+
+		if (
+			matchedLength === CHUNK_LINK_MARKER.length
 		) {
 			for (let i = offset + CHUNK_LINK_MARKER.length; i < data.length; i++) {
 				const byte = data[i]!;
@@ -1053,6 +1069,14 @@ export class FileStream {
 			this.resolvePosition(position);
 
 			const cursor = this.resolveReadCursor(position);
+			if (data.byteLength > 0) {
+				const current = await this.readRawBytesLocked(cursor, 1);
+				if (isUtf8ContinuationByte(current.bytes[0] ?? 0)) {
+					throw MarkDbError.invalidArgument(
+						"Write position is not a UTF-8 character boundary."
+					);
+				}
+			}
 
 			if (shift) {
 				await this.insertRawBytesLocked(cursor, data);

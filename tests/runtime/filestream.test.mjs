@@ -25,6 +25,10 @@ const { FileStream } = await jiti.import(
     resolve(projectRoot, "src/core/markdb/filestream.ts")
 );
 
+const { MarkDbWAL } = await jiti.import(
+    resolve(projectRoot, "src/core/markdb/wal.ts")
+);
+
 const { encodeBytes, decodeBytes } = await jiti.import(
     resolve(projectRoot, "src/core/markdb/filestream.ts")
 );
@@ -53,9 +57,23 @@ class MemoryDataAdapter {
     directories = new Set();
     calls = new Map();
     failures = new Map();
+    delayedFailures = new Map();
+    partialBinaryWrite = null;
 
     failNext(method, error = new Error(`Simulated ${method} failure`)) {
         this.failures.set(method, error);
+    }
+
+    failAfter(method, successfulCalls, error = new Error(`Delayed ${method} failure`)) {
+        this.delayedFailures.set(method, { remaining: successfulCalls, error });
+    }
+
+    failBinaryWritePartiallyAfter(successfulCalls, bytesToWrite = 1) {
+        this.partialBinaryWrite = {
+            remaining: successfulCalls,
+            bytesToWrite,
+            error: new Error("Simulated partial writeBinary failure"),
+        };
     }
 
     record(method) {
@@ -64,6 +82,15 @@ class MemoryDataAdapter {
             const error = this.failures.get(method);
             this.failures.delete(method);
             throw error;
+        }
+
+        const delayed = this.delayedFailures.get(method);
+        if (delayed) {
+            if (delayed.remaining === 0) {
+                this.delayedFailures.delete(method);
+                throw delayed.error;
+            }
+            delayed.remaining -= 1;
         }
     }
 
@@ -157,6 +184,15 @@ class MemoryDataAdapter {
     }
 
     async writeBinary(path, data) {
+        const partial = this.partialBinaryWrite;
+        if (partial?.remaining === 0) {
+            this.partialBinaryWrite = null;
+            this.calls.set("writeBinary", (this.calls.get("writeBinary") ?? 0) + 1);
+            this.files.set(path, new Uint8Array(data).slice(0, partial.bytesToWrite));
+            throw partial.error;
+        }
+        if (partial) partial.remaining -= 1;
+
         this.record("writeBinary");
         const bytes = new Uint8Array(data);
         this.files.set(path, bytes.slice());
@@ -224,6 +260,13 @@ function addChunk(adapter, root, id, payload, options = {}) {
     );
 }
 
+async function writeWalRecords(adapter, root, records, name = "filestream") {
+    const wal = new MarkDbWAL(adapter);
+    await wal.create(`${root}/.wal`, name);
+    for (const record of records) await wal.append(record);
+    return `${root}/.wal/${name}.wal`;
+}
+
 async function createInitializedStream(chunks = [], options = {}) {
     const root = options.root ?? "test-db";
     const adapter = options.adapter ?? new MemoryDataAdapter();
@@ -249,6 +292,37 @@ async function createInitializedStream(chunks = [], options = {}) {
 
 function internal(stream) {
     return stream;
+}
+
+function getChunkIds(stream) {
+    return Array.from(
+        { length: internal(stream).chunkManager.length },
+        (_, index) => internal(stream).chunkManager.get_id_at(index),
+    );
+}
+
+function snapshotPendingState(stream) {
+    const target = internal(stream);
+    return {
+        chunkIds: getChunkIds(stream),
+        pendingChunks: new Map(
+            [...target.pendingChunks].map(([id, bytes]) => [id, bytes.slice()]),
+        ),
+        pendingDeletes: new Set(target.pendingDeletes),
+        cachedChunks: new Map(
+            [...target.chunkCache.entries()]
+                .filter(([id, bytes]) => typeof id === "string" && bytes !== undefined)
+                .map(([id, bytes]) => [id, bytes.slice()]),
+        ),
+    };
+}
+
+function assertPendingStateMatches(stream, expected) {
+    const actual = snapshotPendingState(stream);
+    assert.deepEqual(actual.chunkIds, expected.chunkIds);
+    assert.deepEqual(actual.pendingChunks, expected.pendingChunks);
+    assert.deepEqual(actual.pendingDeletes, expected.pendingDeletes);
+    assert.deepEqual(actual.cachedChunks, expected.cachedChunks);
 }
 
 function assertMarkDbCode(error, code) {
@@ -852,6 +926,57 @@ test("readRawBytesLocked rejects multiple link markers in one chunk", async () =
         ),
         "CORRUPTED_DATA",
     );
+});
+
+test("readRawBytesLocked rejects truncated link-marker prefixes", async (t) => {
+    for (const prefix of [
+        [0xef],
+        [0xef, 0xb7],
+        [0xef, 0xb7, 0x90],
+    ]) {
+        await t.test(prefix.map((byte) => byte.toString(16)).join(" "), async () => {
+            const payload = new Uint8Array(CHUNK_SIZE).fill(EMPTY_SPACE_MARKER);
+            payload.set(encoder.encode("data"));
+            payload.set(prefix, CHUNK_SIZE - prefix.length);
+            const { stream } = await createInitializedStream([
+                { id: "0001", payload },
+                { id: "0002", payload: encoder.encode("next") },
+            ]);
+
+            await rejectsWithCode(
+                internal(stream).readRawBytesLocked({ chunkId: "0001", offset: 0 }, 1),
+                "CORRUPTED_DATA",
+            );
+        });
+    }
+});
+
+test("link marker is valid at the final four payload bytes", async () => {
+    const first = new Uint8Array(CHUNK_SIZE).fill(EMPTY_SPACE_MARKER);
+    first.set(encoder.encode("start"), 0);
+    first.set(CHUNK_LINK_MARKER, CHUNK_SIZE - CHUNK_LINK_MARKER.length);
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: first },
+        { id: "0002", payload: encoder.encode("next") },
+    ]);
+
+    const result = await internal(stream).readRawBytesLocked(
+        { chunkId: "0001", offset: CHUNK_SIZE - CHUNK_LINK_MARKER.length },
+        4,
+    );
+    assert.equal(decoder.decode(result.bytes), "next");
+    assert.deepEqual(result.cursor, { chunkId: "0002", offset: 4 });
+});
+
+test("chunk IDs 2, 10, and 11 retain their documented lexicographic order", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "2", payload: encoder.encode("two") },
+        { id: "10", payload: encoder.encode("ten") },
+        { id: "11", payload: encoder.encode("eleven") },
+    ]);
+
+    assert.deepEqual(getChunkIds(stream), ["10", "11", "2"]);
+    assert.equal(await stream.read(), "teneleventwo");
 });
 
 test("readRawBytesLocked detects a chunk deleted after initialization", async () => {
@@ -1647,3 +1772,1030 @@ test("readString rejects corrupted UTF-8 at offset zero", async () => {
 
 // Their valid and invalid behavior is exercised indirectly through
 // readBytes() and readString() above.
+
+// ---------------------------------------------------------------------------
+// Text-facing read and write APIs
+// ---------------------------------------------------------------------------
+
+test("read returns the complete stream and byte-addressed UTF-8 ranges", async () => {
+    const { stream } = await createInitializedStream();
+    const value = "A¢€😀Z";
+
+    await stream.write(value);
+
+    assert.equal(await stream.read(), value);
+    assert.equal(await stream.read(1, 5), "¢€");
+    assert.equal(await stream.read(encoder.encode("A¢€😀").byteLength), "Z");
+    assert.equal(await stream.read(0, 0), "");
+    assert.equal(await stream.getOffset(), encoder.encode(value).byteLength);
+});
+
+test("read rejects invalid offsets, lengths, and UTF-8-splitting ranges", async (t) => {
+    const { stream } = await createInitializedStream();
+    await stream.write("A😀Z");
+
+    for (const position of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await t.test(`position ${String(position)}`, async () => {
+            await rejectsWithCode(stream.read(position), "INVALID_ARGUMENT");
+        });
+    }
+
+    for (const length of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        await t.test(`length ${String(length)}`, async () => {
+            await rejectsWithCode(stream.read(0, length), "INVALID_ARGUMENT");
+        });
+    }
+
+    await rejectsWithCode(stream.read(2, 1), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.read(encoder.encode("A😀Z").byteLength + 1), "INVALID_ARGUMENT");
+});
+
+test("write replaces the stream, removes obsolete chunks, and supports empty data", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "replace-db");
+
+    await stream.write("A".repeat(CHUNK_SIZE + 1));
+    assert.equal(internal(stream).chunkManager.length, 2);
+
+    await stream.write("replacement");
+    assert.equal(await stream.read(), "replacement");
+    assert.equal(internal(stream).chunkManager.length, 1);
+
+    await stream.write("");
+    assert.equal(await stream.read(), "");
+    assert.equal(await stream.getOffset(), 0);
+
+    const persistedChunks = [...adapter.files.keys()].filter((path) =>
+        path.startsWith("replace-db/chunks/") && path.endsWith(".md"),
+    );
+    assert.deepEqual(persistedChunks, []);
+});
+
+test("write rejects invalid overload arguments and overwrite ranges", async () => {
+    const { stream } = await createInitializedStream();
+    await stream.write("abc");
+
+    await rejectsWithCode(stream.write("first", "second"), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.write(0), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.write(0, 42), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.write(-1, "x"), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.write(CHUNK_SIZE, "xy"), "INVALID_ARGUMENT");
+
+    assert.equal(await stream.read(), "abc");
+});
+
+test("writeString and shiftWrite overwrite or insert UTF-8 text at byte offsets", async () => {
+    const { adapter, stream } = await createInitializedStream();
+    await stream.write("A¢€Z");
+
+    await stream.writeString(1, "β");
+    assert.equal(await stream.read(), "Aβ€Z");
+
+    const insertionOffset = encoder.encode("Aβ").byteLength;
+    await stream.shiftWrite(insertionOffset, "🙂+");
+    assert.equal(await stream.read(), "Aβ🙂+€Z");
+
+    await stream.flush();
+    const reopened = new FileStream(adapter, "test-db");
+    assert.equal(await reopened.read(), "Aβ🙂+€Z");
+});
+
+test("writeBytes validates data, shift flags, UTF-8, and logical bounds", async () => {
+    const { stream } = await createInitializedStream();
+    await stream.write("abc");
+
+    await rejectsWithCode(stream.writeBytes(0, [0x41]), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.writeBytes(0, new Uint8Array([0xf0])), "INVALID_ARGUMENT");
+    await rejectsWithCode(stream.writeBytes(0, new Uint8Array(), "yes"), "INVALID_ARGUMENT");
+    await rejectsWithCode(
+        stream.writeBytes(CHUNK_SIZE - 1, new Uint8Array([0x41, 0x42])),
+        "INVALID_ARGUMENT",
+    );
+
+    await stream.writeBytes(1, new Uint8Array([0x42]));
+    assert.equal(await stream.read(), "aBc");
+});
+
+test("append rejects non-string data and treats empty strings as no-ops", async () => {
+    const { stream } = await createInitializedStream();
+    await rejectsWithCode(stream.append(42), "INVALID_ARGUMENT");
+    await stream.append("");
+    assert.equal(await stream.getOffset(), 0);
+    assert.equal(internal(stream).chunkManager.length, 0);
+});
+
+test("flush retains staged changes after a chunk write failure and can retry", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "flush-retry-db");
+    await stream.append("persist me 😀");
+
+    adapter.failNext("writeBinary");
+    await rejectsWithCode(stream.flush(), "IO_ERROR");
+    assert.ok(internal(stream).pendingChunks.size > 0);
+
+    await stream.flush();
+    assert.equal(internal(stream).pendingChunks.size, 0);
+
+    const reopened = new FileStream(adapter, "flush-retry-db");
+    assert.equal(await reopened.read(), "persist me 😀");
+});
+
+test("writeChunk rejects invalid identifiers, commit IDs, payloads, and markers", async (t) => {
+    const { stream } = await createInitializedStream();
+    const invalidCases = [
+        ["empty chunk ID", "", "commit", new Uint8Array(), "INVALID_ARGUMENT"],
+        ["path chunk ID", "../chunk", "commit", new Uint8Array(), "INVALID_ARGUMENT"],
+        ["empty commit ID", "chunk", "", new Uint8Array(), "INVALID_ARGUMENT"],
+        ["non-byte payload", "chunk", "commit", "text", "INVALID_ARGUMENT"],
+        ["oversized payload", "chunk", "commit", new Uint8Array(CHUNK_SIZE + 1), "INVALID_ARGUMENT"],
+        ["data after marker", "chunk", "commit", concatBytes(CHUNK_LINK_MARKER, new Uint8Array([0x41])), "CORRUPTED_DATA"],
+        ["duplicate marker", "chunk", "commit", concatBytes(CHUNK_LINK_MARKER, CHUNK_LINK_MARKER), "CORRUPTED_DATA"],
+    ];
+
+    for (const [label, chunkId, commitId, payload, code] of invalidCases) {
+        await t.test(label, async () => {
+            await rejectsWithCode(
+                internal(stream).writeChunk(chunkId, payload, commitId),
+                code,
+            );
+        });
+    }
+});
+
+test("overwrite handles byte boundaries, physical chunks, and linked traversal", async (t) => {
+    const makeFullPair = async (prefix = "A", suffix = "B") => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: new Uint8Array(CHUNK_SIZE).fill(prefix.charCodeAt(0)) },
+            { id: "0002", payload: new Uint8Array(CHUNK_SIZE).fill(suffix.charCodeAt(0)) },
+        ]);
+        return stream;
+    };
+
+    await t.test("at byte offset zero", async () => {
+        const stream = await makeFullPair();
+        await stream.writeBytes(0, encoder.encode("Z"));
+        assert.equal((await stream.readBytes(0, 1)).bytes[0], 0x5a);
+        assert.equal(await stream.getOffset(), CHUNK_SIZE * 2);
+    });
+
+    await t.test("in the middle of a chunk", async () => {
+        const stream = await makeFullPair();
+        await stream.writeBytes(123, encoder.encode("XYZ"));
+        assert.deepEqual((await stream.readBytes(122, 5)).bytes, encoder.encode("AXYZA"));
+    });
+
+    await t.test("at the final allocated byte", async () => {
+        const stream = await makeFullPair();
+        await stream.writeBytes(CHUNK_SIZE * 2 - 1, encoder.encode("Z"));
+        assert.equal((await stream.readBytes(CHUNK_SIZE * 2 - 1, 1)).bytes[0], 0x5a);
+    });
+
+    await t.test("across a natural physical boundary", async () => {
+        const stream = await makeFullPair();
+        await stream.writeBytes(CHUNK_SIZE - 2, encoder.encode("WXYZ"));
+        assert.deepEqual(
+            (await stream.readBytes(CHUNK_SIZE - 2, 4)).bytes,
+            encoder.encode("WXYZ"),
+        );
+        assert.equal(await stream.getOffset(), CHUNK_SIZE * 2);
+    });
+
+    await t.test("across a link marker without changing length", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: linkedPayload(encoder.encode("left"), CHUNK_SIZE - 8) },
+            { id: "0002", payload: encoder.encode("right") },
+        ]);
+        const beforeLength = await stream.getOffset();
+        await stream.writeBytes({ chunkId: "0001", offset: 2 }, encoder.encode("XY"));
+        assert.equal(decoder.decode((await stream.readBytes(0, 9)).bytes), "leXYright");
+        assert.equal(await stream.getOffset(), beforeLength);
+    });
+
+    await t.test("rejects starting inside a UTF-8 character", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: encoder.encode("A😀B") },
+        ]);
+        await rejectsWithCode(stream.writeBytes(2, encoder.encode("X")), "INVALID_ARGUMENT");
+    });
+});
+
+test("overwrite fails atomically when a later physical chunk is missing", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: new Uint8Array(CHUNK_SIZE).fill(0x41) },
+        { id: "0002", payload: new Uint8Array(CHUNK_SIZE).fill(0x42) },
+    ], { adapter });
+    await internal(stream).getChunkPayload("0001");
+    const before = snapshotPendingState(stream);
+
+    adapter.files.delete("test-db/chunks/0002.md");
+    await rejectsWithCode(
+        stream.writeBytes(CHUNK_SIZE - 1, encoder.encode("XY")),
+        "CORRUPTED_DATA",
+    );
+    assertPendingStateMatches(stream, before);
+});
+
+test("insertion positions preserve linked traversal and reject marker interiors", async (t) => {
+    await t.test("at byte offset zero", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: encoder.encode("abc") },
+        ]);
+        await stream.writeBytes(0, encoder.encode("!"), true);
+        assert.equal(decoder.decode((await stream.readBytes(0, 4)).bytes), "!abc");
+    });
+
+    await t.test("at the end of application data", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: encoder.encode("abc") },
+        ]);
+        await stream.writeBytes(3, encoder.encode("!"), true);
+        assert.equal(decoder.decode((await stream.readBytes(0, 4)).bytes), "abc!");
+    });
+
+    await t.test("at a physical chunk boundary", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: new Uint8Array(CHUNK_SIZE).fill(0x41) },
+            { id: "0002", payload: encoder.encode("tail") },
+        ]);
+        await stream.writeBytes(CHUNK_SIZE, encoder.encode("!"), true);
+        const bytes = (await stream.readBytes(CHUNK_SIZE - 1, 6)).bytes;
+        assert.equal(decoder.decode(bytes), "A!tail");
+    });
+
+    await t.test("immediately before a marker", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: linkedPayload(encoder.encode("left"), CHUNK_SIZE - 8) },
+            { id: "0002", payload: encoder.encode("right") },
+        ]);
+        await stream.writeBytes({ chunkId: "0001", offset: 3 }, encoder.encode("!"), true);
+        assert.equal(decoder.decode((await stream.readBytes(0, 10)).bytes), "lef!tright");
+    });
+
+    await t.test("at a marker start continues at the next chunk", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: linkedPayload(encoder.encode("left"), CHUNK_SIZE - 8) },
+            { id: "0002", payload: encoder.encode("right") },
+        ]);
+        await stream.writeBytes({ chunkId: "0001", offset: 4 }, encoder.encode("!"), true);
+        assert.equal(decoder.decode((await stream.readBytes(0, 10)).bytes), "left!right");
+    });
+
+    await t.test("rejects positions inside the reserved marker", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "0001", payload: linkedPayload(encoder.encode("left"), CHUNK_SIZE - 8) },
+            { id: "0002", payload: encoder.encode("right") },
+        ]);
+        await rejectsWithCode(
+            stream.writeBytes({ chunkId: "0001", offset: 5 }, encoder.encode("!"), true),
+            "INVALID_ARGUMENT",
+        );
+    });
+
+    await t.test("preserves later chunk IDs and app data", async () => {
+        const { stream } = await createInitializedStream([
+            { id: "a0", payload: linkedPayload(encoder.encode("first")) },
+            { id: "a1", payload: linkedPayload(encoder.encode("middle")) },
+            { id: "a2", payload: encoder.encode("last") },
+        ]);
+        const idsBefore = getChunkIds(stream);
+        await stream.writeBytes({ chunkId: idsBefore[0], offset: 2 }, encoder.encode("INSERT"), true);
+        assert.equal(decoder.decode((await stream.readBytes(0, 21)).bytes), "fiINSERTrstmiddlelast");
+        assert.deepEqual(getChunkIds(stream).slice(0, idsBefore.length), idsBefore);
+    });
+});
+
+test("insertion expands by one and multiple chunks without leaking marker bytes", async (t) => {
+    for (const insertedLength of [CHUNK_SIZE + 1, CHUNK_SIZE * 2 + 3]) {
+        await t.test(`${insertedLength} inserted bytes`, async () => {
+            const { stream } = await createInitializedStream([
+                { id: "a0", payload: encoder.encode("tail") },
+            ]);
+            await stream.writeBytes(0, new Uint8Array(insertedLength).fill(0x41), true);
+            const expected = new Uint8Array(insertedLength + 4);
+            expected.fill(0x41, 0, insertedLength);
+            expected.set(encoder.encode("tail"), insertedLength);
+            assert.deepEqual((await stream.readBytes(0, expected.byteLength)).bytes, expected);
+
+            const payloads = [];
+            for (const chunkId of getChunkIds(stream)) {
+                payloads.push(await internal(stream).getChunkPayload(chunkId));
+            }
+            for (const payload of payloads) {
+                const markerOffset = payload.indexOf(CHUNK_LINK_MARKER[0]);
+                if (markerOffset === -1) continue;
+                assert.deepEqual(payload.subarray(markerOffset, markerOffset + 4), CHUNK_LINK_MARKER);
+                assert.ok([...payload.subarray(markerOffset + 4)].every((byte) => byte === EMPTY_SPACE_MARKER));
+            }
+        });
+    }
+});
+
+test("failed insertion preserves chunk order, pending maps, deletes, and cache", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([
+        { id: "a0", payload: linkedPayload(encoder.encode("first")) },
+        { id: "a1", payload: linkedPayload(encoder.encode("middle")) },
+        { id: "a2", payload: encoder.encode("last") },
+    ], { adapter });
+    const first = getChunkIds(stream)[0];
+    const idsBefore = getChunkIds(stream);
+    const pendingBefore = new Map(internal(stream).pendingChunks);
+    internal(stream).pendingDeletes.add("pending-delete");
+    const deletesBefore = new Set(internal(stream).pendingDeletes);
+    adapter.failAfter("readBinary", 2);
+
+    await rejectsWithCode(
+        stream.writeBytes({ chunkId: first, offset: 1 }, encoder.encode("insert"), true),
+        "IO_ERROR",
+    );
+    assert.deepEqual(getChunkIds(stream), idsBefore);
+    assert.deepEqual(internal(stream).pendingChunks, pendingBefore);
+    assert.deepEqual(internal(stream).pendingDeletes, deletesBefore);
+    assert.deepEqual(await internal(stream).getChunkPayload(idsBefore[0]), linkedPayload(encoder.encode("first")));
+    assert.deepEqual(await internal(stream).getChunkPayload(idsBefore[1]), linkedPayload(encoder.encode("middle")));
+});
+
+test("failed append restores all staged state and succeeds when retried", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([], { adapter });
+    await stream.append("initial");
+    const before = snapshotPendingState(stream);
+    const originalInsert = internal(stream).insertRawBytesLocked.bind(stream);
+    internal(stream).insertRawBytesLocked = async (...args) => {
+        await originalInsert(...args);
+        throw new Error("Injected failure after insertion staging");
+    };
+
+    await assert.rejects(stream.append("tail"), /Injected failure after insertion staging/);
+    assertPendingStateMatches(stream, before);
+
+    internal(stream).insertRawBytesLocked = originalInsert;
+    await stream.append("tail");
+    assert.equal(await stream.read(), "initialtail");
+});
+
+test("flush persists CREATE and UPDATE records and repeated flush is a no-op", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "flush-actions-db");
+    await stream.append("create");
+    await stream.flush();
+    const chunkId = getChunkIds(stream)[0];
+    const firstFile = new Uint8Array(await adapter.readBinary(`flush-actions-db/chunks/${chunkId}.md`));
+    const firstPayload = await internal(stream).readChunk(chunkId);
+    assert.deepEqual(firstPayload, encoder.encode("create"));
+
+    const writesBefore = adapter.calls.get("writeBinary");
+    await stream.flush();
+    assert.equal(adapter.calls.get("writeBinary"), writesBefore);
+
+    await stream.writeBytes(0, encoder.encode("U"));
+    await stream.flush();
+    assert.deepEqual(await internal(stream).readChunk(chunkId), encoder.encode("Ureate"));
+    assert.notDeepEqual(new Uint8Array(await adapter.readBinary(`flush-actions-db/chunks/${chunkId}.md`)), firstFile);
+});
+
+test("flush records CREATE, UPDATE, and DELETE actions with pending-update precedence", async () => {
+    const adapter = new MemoryDataAdapter();
+    const actions = [];
+    const originalAppend = adapter.append.bind(adapter);
+    adapter.append = async (path, data) => {
+        if (path.endsWith("filestream.wal")) {
+            const action = data.match(/ \| (CREATE|UPDATE|DELETE) \| /)?.[1];
+            if (action) actions.push(action);
+        }
+        return originalAppend(path, data);
+    };
+
+    const stream = new FileStream(adapter, "wal-actions-db");
+    await stream.append("created");
+    await stream.flush();
+    assert.deepEqual(actions, ["CREATE"]);
+
+    actions.length = 0;
+    await stream.writeBytes(0, encoder.encode("U"));
+    await stream.flush();
+    assert.deepEqual(actions, ["UPDATE"]);
+
+    actions.length = 0;
+    const chunkId = getChunkIds(stream)[0];
+    internal(stream).pendingChunks.set(chunkId, encoder.encode("updated"));
+    internal(stream).pendingDeletes.add(chunkId);
+    await stream.flush();
+    assert.deepEqual(actions, ["UPDATE"]);
+    assert.equal(adapter.files.has(`wal-actions-db/chunks/${chunkId}.md`), true);
+
+    actions.length = 0;
+    internal(stream).pendingDeletes.add(chunkId);
+    await stream.flush();
+    assert.deepEqual(actions, ["DELETE"]);
+    assert.equal(adapter.files.has(`wal-actions-db/chunks/${chunkId}.md`), false);
+});
+
+test("WAL creation failure preserves pending changes for a later flush", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "wal-create-failure-db");
+    await stream.append("pending");
+    adapter.failNext("write");
+
+    await rejectsWithCode(stream.flush(), "IO_ERROR");
+    assert.ok(internal(stream).pendingChunks.size > 0);
+    await stream.flush();
+    assert.equal(await new FileStream(adapter, "wal-create-failure-db").read(), "pending");
+});
+
+test("flush failures preserve pending state across WAL append and later chunk writes", async (t) => {
+    await t.test("WAL append failure", async () => {
+        const adapter = new MemoryDataAdapter();
+        const stream = new FileStream(adapter, "wal-append-failure-db");
+        await stream.append("pending");
+        adapter.failNext("append");
+        await rejectsWithCode(stream.flush(), "IO_ERROR");
+        assert.ok(internal(stream).pendingChunks.size > 0);
+        await stream.flush();
+        assert.equal(await new FileStream(adapter, "wal-append-failure-db").read(), "pending");
+    });
+
+    await t.test("second physical chunk write fails after the first succeeds", async () => {
+        const adapter = new MemoryDataAdapter();
+        const stream = new FileStream(adapter, "second-chunk-failure-db");
+        await stream.append("A".repeat(CHUNK_SIZE));
+        await stream.append("B");
+        adapter.failAfter("writeBinary", 1);
+        await rejectsWithCode(stream.flush(), "IO_ERROR");
+        assert.equal(internal(stream).pendingChunks.size, 2);
+
+        const reopened = new FileStream(adapter, "second-chunk-failure-db");
+        assert.equal(await reopened.read(), "A".repeat(CHUNK_SIZE) + "B");
+    });
+
+    await t.test("partial physical write is repaired by WAL recovery", async () => {
+        const adapter = new MemoryDataAdapter();
+        const stream = new FileStream(adapter, "partial-write-failure-db");
+        await stream.append("complete value");
+        adapter.failBinaryWritePartiallyAfter(0, 3);
+        await rejectsWithCode(stream.flush(), "IO_ERROR");
+
+        const reopened = new FileStream(adapter, "partial-write-failure-db");
+        assert.equal(await reopened.read(), "complete value");
+    });
+
+    await t.test("WAL cleanup failure keeps pending state and can be retried", async () => {
+        const adapter = new MemoryDataAdapter();
+        const stream = new FileStream(adapter, "wal-close-failure-db");
+        await stream.append("saved then cleanup failed");
+        adapter.failNext("trashSystem");
+        await rejectsWithCode(stream.flush(), "IO_ERROR");
+        assert.ok(internal(stream).pendingChunks.size > 0);
+        await stream.flush();
+        assert.equal(await new FileStream(adapter, "wal-close-failure-db").read(), "saved then cleanup failed");
+    });
+});
+
+test("flush deletes staged chunks and removes them from the cache", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: encoder.encode("one") },
+        { id: "0002", payload: encoder.encode("two") },
+    ], { adapter });
+    const removedId = "0002";
+    await internal(stream).getChunkPayload(removedId);
+    internal(stream).pendingDeletes.add(removedId);
+
+    await stream.flush();
+    assert.equal(adapter.files.has(`test-db/chunks/${removedId}.md`), false);
+    assert.equal(internal(stream).chunkCache.has(removedId), false);
+    await rejectsWithCode(internal(stream).getChunkPayload(removedId), "CORRUPTED_DATA");
+});
+
+test("flush retries a physical deletion failure after WAL replay", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: encoder.encode("one") },
+        { id: "0002", payload: encoder.encode("two") },
+    ], { adapter });
+    internal(stream).pendingDeletes.add("0002");
+    adapter.failNext("remove");
+
+    await rejectsWithCode(stream.flush(), "IO_ERROR");
+    assert.ok(internal(stream).pendingDeletes.has("0002"));
+    await stream.flush();
+    assert.equal(adapter.files.has("test-db/chunks/0002.md"), false);
+});
+
+test("flush retries after a later deletion fails", async () => {
+    const adapter = new MemoryDataAdapter();
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: encoder.encode("one") },
+        { id: "0002", payload: encoder.encode("two") },
+        { id: "0003", payload: encoder.encode("three") },
+    ], { adapter });
+    for (const id of ["0001", "0002", "0003"]) {
+        internal(stream).pendingDeletes.add(id);
+    }
+    adapter.failAfter("remove", 1);
+
+    await rejectsWithCode(stream.flush(), "IO_ERROR");
+    assert.equal(adapter.files.has("test-db/chunks/0001.md"), false);
+    assert.equal(adapter.files.has("test-db/chunks/0002.md"), true);
+    assert.equal(internal(stream).pendingDeletes.size, 3);
+
+    await stream.flush();
+    for (const id of ["0001", "0002", "0003"]) {
+        assert.equal(adapter.files.has(`test-db/chunks/${id}.md`), false);
+    }
+});
+
+test("append handles empty, boundary, multi-chunk, and Unicode cases", async (t) => {
+    const cases = [
+        ["empty initial append", "", ""],
+        ["exact chunk then append", "A".repeat(CHUNK_SIZE) + "B", "A".repeat(CHUNK_SIZE) + "B"],
+        ["multiple chunks", "C".repeat(CHUNK_SIZE * 2 + 7), "C".repeat(CHUNK_SIZE * 2 + 7)],
+        ["Unicode across physical boundary", "x".repeat(CHUNK_SIZE - 2) + "😀", "x".repeat(CHUNK_SIZE - 2) + "😀"],
+    ];
+
+    for (const [label, value, expected] of cases) {
+        await t.test(label, async () => {
+            const { adapter, stream } = await createInitializedStream();
+            if (value) {
+                const split = Math.floor(value.length / 2);
+                await stream.append(value.slice(0, split));
+                await stream.append(value.slice(split));
+            } else {
+                await stream.append(value);
+            }
+            assert.equal(await stream.read(), expected);
+            await stream.flush();
+            assert.equal(await new FileStream(adapter, "test-db").read(), expected);
+        });
+    }
+});
+
+test("append handles one to three bytes of remaining payload capacity", async (t) => {
+    for (const freeBytes of [1, 2, 3]) {
+        await t.test(`${freeBytes} bytes remaining`, async () => {
+            const adapter = new MemoryDataAdapter();
+            const payload = new Uint8Array(CHUNK_SIZE - freeBytes).fill(0x61);
+            const { stream } = await createInitializedStream([
+                { id: "a0", payload },
+            ], { adapter });
+            const appended = "Z".repeat(freeBytes + 4);
+
+            await stream.append(appended);
+            const expected = "a".repeat(payload.byteLength) + appended;
+            assert.equal(await stream.read(), expected);
+            assert.equal(getChunkIds(stream).length, 2);
+
+            await stream.flush();
+            assert.equal(await new FileStream(adapter, "test-db").read(), expected);
+        });
+    }
+});
+
+test("append against a pending final-chunk deletion fails without changing state", async () => {
+    const { stream } = await createInitializedStream([
+        { id: "0001", payload: encoder.encode("value") },
+    ]);
+    internal(stream).pendingDeletes.add("0001");
+    const before = snapshotPendingState(stream);
+
+    await rejectsWithCode(stream.append("tail"), "CORRUPTED_DATA");
+    assertPendingStateMatches(stream, before);
+});
+
+test("append works after staged overwrite, insertion, and linked chunks", async (t) => {
+    await t.test("after overwrite and insertion", async () => {
+        const { stream } = await createInitializedStream();
+        await stream.write("abcdef");
+        await stream.writeBytes(1, encoder.encode("X"));
+        await stream.writeBytes(3, encoder.encode("+"), true);
+        await stream.append("tail");
+        assert.equal(await stream.read(), "aXc+deftail");
+    });
+
+    await t.test("after multiple linked chunks", async () => {
+        const { adapter, stream } = await createInitializedStream([
+            { id: "a0", payload: linkedPayload(encoder.encode("one")) },
+            { id: "a1", payload: linkedPayload(encoder.encode("two")) },
+            { id: "a2", payload: encoder.encode("three") },
+        ]);
+        await stream.append("tail");
+        assert.equal(await stream.read(), "onetwothreetail");
+        await stream.flush();
+        assert.equal(await new FileStream(adapter, "test-db").read(), "onetwothreetail");
+    });
+});
+
+test("recovery replays CREATE, UPDATE, DELETE in order and is idempotent", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("recover-db");
+    adapter.directories.add("recover-db/chunks");
+    addChunk(adapter, "recover-db", "chunk-b", encoder.encode("old"));
+
+    await writeWalRecords(adapter, "recover-db", [
+        { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("first")) },
+        { type: "FILESTREAM_CHUNK", action: "UPDATE", path: "chunk-a", data: encodeBytes(encoder.encode("second")) },
+        { type: "FILESTREAM_CHUNK", action: "DELETE", path: "chunk-b", data: "" },
+    ]);
+
+    const stream = new FileStream(adapter, "recover-db");
+    await stream.initialize();
+    assert.deepEqual(getChunkIds(stream), ["chunk-a"]);
+    assert.equal(decoder.decode((await stream.readBytes(0, 6)).bytes), "second");
+    assert.equal(adapter.files.has("recover-db/chunks/chunk-b.md"), false);
+    assert.equal(adapter.files.has("recover-db/.wal/filestream.wal"), false);
+
+    await internal(stream).recover();
+    assert.equal(await stream.read(), "second");
+});
+
+test("recovery supports idempotent delete and CREATE replacing an existing chunk", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("recover-repeat-db");
+    adapter.directories.add("recover-repeat-db/chunks");
+    addChunk(adapter, "recover-repeat-db", "chunk-a", encoder.encode("old"));
+    await writeWalRecords(adapter, "recover-repeat-db", [
+        { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("new")) },
+        { type: "FILESTREAM_CHUNK", action: "DELETE", path: "gone", data: "" },
+    ]);
+
+    const stream = new FileStream(adapter, "recover-repeat-db");
+    await stream.initialize();
+    assert.equal(await stream.read(), "new");
+});
+
+test("recovery preserves DELETE then CREATE and CREATE then DELETE order", async (t) => {
+    await t.test("DELETE then CREATE restores the new chunk", async () => {
+        const adapter = new MemoryDataAdapter();
+        adapter.directories.add("recover-delete-create-db");
+        adapter.directories.add("recover-delete-create-db/chunks");
+        addChunk(adapter, "recover-delete-create-db", "chunk-a", encoder.encode("old"));
+        await writeWalRecords(adapter, "recover-delete-create-db", [
+            { type: "FILESTREAM_CHUNK", action: "DELETE", path: "chunk-a", data: "" },
+            { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("new")) },
+        ]);
+
+        const stream = new FileStream(adapter, "recover-delete-create-db");
+        await stream.initialize();
+        assert.equal(await stream.read(), "new");
+    });
+
+    await t.test("CREATE then DELETE leaves no chunk", async () => {
+        const adapter = new MemoryDataAdapter();
+        adapter.directories.add("recover-create-delete-db");
+        adapter.directories.add("recover-create-delete-db/chunks");
+        await writeWalRecords(adapter, "recover-create-delete-db", [
+            { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("new")) },
+            { type: "FILESTREAM_CHUNK", action: "DELETE", path: "chunk-a", data: "" },
+        ]);
+
+        const stream = new FileStream(adapter, "recover-create-delete-db");
+        await stream.initialize();
+        assert.deepEqual(getChunkIds(stream), []);
+        assert.equal(await stream.read(), "");
+    });
+});
+
+test("recovery retries after WAL discard fails", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("recover-discard-retry-db");
+    adapter.directories.add("recover-discard-retry-db/chunks");
+    const walPath = await writeWalRecords(adapter, "recover-discard-retry-db", [
+        { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("recovered")) },
+    ]);
+    adapter.failNext("trashSystem");
+
+    const stream = new FileStream(adapter, "recover-discard-retry-db");
+    await rejectsWithCode(stream.initialize(), "RECOVERY_FAILED");
+    assert.equal(adapter.files.has(walPath), true);
+    await stream.initialize();
+    assert.equal(await stream.read(), "recovered");
+    assert.equal(adapter.files.has(walPath), false);
+});
+
+test("recovery rejects UPDATE for a missing chunk and preserves WAL for retry", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("recover-missing-update-db");
+    adapter.directories.add("recover-missing-update-db/chunks");
+    const walPath = await writeWalRecords(adapter, "recover-missing-update-db", [
+        { type: "FILESTREAM_CHUNK", action: "UPDATE", path: "missing", data: encodeBytes(encoder.encode("value")) },
+    ]);
+
+    const stream = new FileStream(adapter, "recover-missing-update-db");
+    await rejectsWithCode(stream.initialize(), "RECOVERY_FAILED");
+    assert.equal(adapter.files.has(walPath), true);
+
+    addChunk(adapter, "recover-missing-update-db", "missing", encoder.encode("old"));
+    await stream.initialize();
+    assert.equal(await stream.read(), "value");
+    assert.equal(adapter.files.has(walPath), false);
+});
+
+test("recovery rejects unsupported record types and invalid chunk paths", async (t) => {
+    const cases = [
+        ["unsupported type", { type: "OTHER", action: "CREATE", path: "chunk", data: "" }],
+        ["path traversal", { type: "FILESTREAM_CHUNK", action: "CREATE", path: "../escape", data: encodeBytes(encoder.encode("x")) }],
+    ];
+    for (const [label, record] of cases) {
+        await t.test(label, async () => {
+            const adapter = new MemoryDataAdapter();
+            adapter.directories.add("recover-invalid-db");
+            adapter.directories.add("recover-invalid-db/chunks");
+            await writeWalRecords(adapter, "recover-invalid-db", [record]);
+            const stream = new FileStream(adapter, "recover-invalid-db");
+            await rejectsWithCode(stream.initialize(), "RECOVERY_FAILED");
+            assert.equal(adapter.files.has("recover-invalid-db/.wal/filestream.wal"), true);
+        });
+    }
+});
+
+test("recovery rejects malformed Base64 and retries after a replay failure", async () => {
+    const adapter = new MemoryDataAdapter();
+    adapter.directories.add("recover-retry-db");
+    adapter.directories.add("recover-retry-db/chunks");
+    const walPath = await writeWalRecords(adapter, "recover-retry-db", [
+        { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("valid")) },
+        { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-b", data: "%%%" },
+    ]);
+
+    const stream = new FileStream(adapter, "recover-retry-db");
+    await rejectsWithCode(stream.initialize(), "RECOVERY_FAILED");
+    assert.equal(internal(stream).initialized, false);
+    assert.deepEqual(getChunkIds(stream), []);
+    assert.equal(adapter.files.has(walPath), true);
+    const walContents = await adapter.read(walPath);
+    adapter.putFile(walPath, walContents.replace("%%%", encodeBytes(encoder.encode("repaired"))));
+
+    await stream.initialize();
+    assert.equal(decoder.decode((await stream.readBytes(0, 5)).bytes), "valid");
+    assert.equal(decoder.decode((await internal(stream).readChunk("chunk-b"))), "repaired");
+});
+
+test("recovery rejects truncated WAL records and succeeds after repair", async (t) => {
+    const cases = [
+        ["missing fields", "1 | FILESTREAM_CHUNK | CREATE"],
+        ["truncated encoded data", "1 | FILESTREAM_CHUNK | CREATE | chunk-a | YW"],
+    ];
+
+    for (const [label, recordLine] of cases) {
+        await t.test(label, async () => {
+            const adapter = new MemoryDataAdapter();
+            adapter.directories.add("recover-truncated-wal-db");
+            adapter.directories.add("recover-truncated-wal-db/chunks");
+            const walPath = await writeWalRecords(adapter, "recover-truncated-wal-db", []);
+            const header = String(adapter.files.get(walPath)).split("\n", 1)[0];
+            adapter.putFile(walPath, `${header}\n${recordLine}`);
+
+            const stream = new FileStream(adapter, "recover-truncated-wal-db");
+            await rejectsWithCode(stream.initialize(), "RECOVERY_FAILED");
+            assert.equal(internal(stream).initialized, false);
+            assert.equal(adapter.files.has(walPath), true);
+
+            const validWal = await writeWalRecords(adapter, "recover-truncated-wal-db", [
+                { type: "FILESTREAM_CHUNK", action: "CREATE", path: "chunk-a", data: encodeBytes(encoder.encode("repaired")) },
+            ], "repair");
+            adapter.putFile(walPath, adapter.files.get(validWal));
+            adapter.files.delete(validWal);
+
+            await stream.initialize();
+            assert.equal(await stream.read(), "repaired");
+            assert.equal(internal(stream).initialized, true);
+        });
+    }
+});
+
+test("failed flush followed by a new stream recovers the committed WAL", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "flush-reopen-recovery-db");
+    await stream.append("recover the write");
+    adapter.failNext("writeBinary");
+    await rejectsWithCode(stream.flush(), "IO_ERROR");
+
+    const reopened = new FileStream(adapter, "flush-reopen-recovery-db");
+    assert.equal(await reopened.read(), "recover the write");
+    assert.equal(adapter.files.has("flush-reopen-recovery-db/.wal/filestream.wal"), false);
+});
+
+test("mixed UTF-8 writes and reads match a byte-oriented reference after reload", async () => {
+    const adapter = new MemoryDataAdapter();
+    const stream = new FileStream(adapter, "reference-db");
+    const referenceDecoder = new TextDecoder("utf-8", { fatal: true });
+    let expected = "x".repeat(CHUNK_SIZE - 1) + "😀tail";
+
+    const assertMatches = async (target) => {
+        assert.equal(await target.read(), expected);
+        assert.equal(await target.getOffset(), encoder.encode(expected).byteLength);
+    };
+
+    const overwriteReference = (offset, value) => {
+        const current = encoder.encode(expected);
+        const replacement = encoder.encode(value);
+        const updated = new Uint8Array(Math.max(current.byteLength, offset + replacement.byteLength));
+        updated.set(current);
+        updated.set(replacement, offset);
+        expected = referenceDecoder.decode(updated);
+    };
+
+    const insertReference = (offset, value) => {
+        const current = encoder.encode(expected);
+        const inserted = encoder.encode(value);
+        const updated = new Uint8Array(current.byteLength + inserted.byteLength);
+        updated.set(current.subarray(0, offset));
+        updated.set(inserted, offset);
+        updated.set(current.subarray(offset), offset + inserted.byteLength);
+        expected = referenceDecoder.decode(updated);
+    };
+
+    await stream.write(expected);
+    await assertMatches(stream);
+
+    await stream.write(12, "MARK");
+    overwriteReference(12, "MARK");
+    await assertMatches(stream);
+
+    const insertionOffset = CHUNK_SIZE - 4;
+    await stream.shiftWrite(insertionOffset, "🙂INSERT🙂");
+    insertReference(insertionOffset, "🙂INSERT🙂");
+    await assertMatches(stream);
+
+    await stream.append("\nlast line");
+    expected += "\nlast line";
+    await assertMatches(stream);
+
+    await stream.flush();
+    const reopened = new FileStream(adapter, "reference-db");
+    await assertMatches(reopened);
+
+    await reopened.write("");
+    expected = "";
+    await assertMatches(reopened);
+});
+
+test("seeded mutation sequence matches an independent byte-array model", async () => {
+    const adapter = new MemoryDataAdapter();
+    let stream = new FileStream(adapter, "seeded-reference-db");
+    let expected = "x".repeat(CHUNK_SIZE - 8);
+    let seed = 0x5eed1234;
+    const random = (limit) => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed % limit;
+    };
+    const check = async () => {
+        assert.equal(await stream.read(), expected);
+        assert.equal(await stream.getOffset(), encoder.encode(expected).byteLength);
+    };
+
+    await stream.write(expected);
+    await check();
+
+    for (let index = 0; index < 36; index += 1) {
+        const current = encoder.encode(expected);
+        const operation = random(3);
+
+        if (operation === 0) {
+            const value = String.fromCharCode(97 + random(26)).repeat(1 + random(4));
+            await stream.append(value);
+            expected += value;
+        } else if (operation === 1) {
+            const offset = random(Math.max(1, current.byteLength));
+            const value = String.fromCharCode(65 + random(26));
+            await stream.writeBytes(offset, encoder.encode(value));
+            const updated = current.slice();
+            updated[offset] = value.charCodeAt(0);
+            expected = decoder.decode(updated);
+        } else {
+            const offset = random(current.byteLength + 1);
+            const value = String.fromCharCode(48 + random(10)).repeat(1 + random(3));
+            await stream.writeBytes(offset, encoder.encode(value), true);
+            expected = expected.slice(0, offset) + value + expected.slice(offset);
+        }
+
+        await check();
+
+        if (index % 9 === 8) {
+            await stream.flush();
+            stream = new FileStream(adapter, "seeded-reference-db");
+            await check();
+        }
+    }
+
+    await stream.flush();
+    stream = new FileStream(adapter, "seeded-reference-db");
+    await check();
+});
+
+test("concurrent append calls preserve every complete value", async () => {
+    const stream = new FileStream(new MemoryDataAdapter(), "concurrent-append-db");
+    const values = Array.from({ length: 32 }, (_, index) => `entry-${index}|`);
+
+    await Promise.all(values.map((value) => stream.append(value)));
+
+    const actualValues = (await stream.read()).split("|").filter(Boolean).sort();
+    assert.deepEqual(actualValues, values.map((value) => value.slice(0, -1)).sort());
+    assert.equal(await stream.getOffset(), encoder.encode(values.join("")).byteLength);
+});
+
+test("concurrent overwrites and flush do not lose staged changes", async () => {
+    const adapter = new MemoryDataAdapter();
+    let stream = new FileStream(adapter, "concurrent-flush-db");
+    const length = 96;
+    const expected = new Array(length).fill(".");
+    await stream.write(expected.join(""));
+
+    const mutations = expected.map(async (_, index) => {
+        const value = String.fromCharCode(65 + (index % 26));
+        expected[index] = value;
+        await stream.writeBytes(index, encoder.encode(value));
+    });
+
+    await Promise.all([
+        ...mutations,
+        stream.flush(),
+    ]);
+
+    const expectedText = expected.join("");
+    assert.equal(await stream.read(), expectedText);
+    await stream.flush();
+
+    stream = new FileStream(adapter, "concurrent-flush-db");
+    assert.equal(await stream.read(), expectedText);
+});
+
+test("empty and zero-length overwrites and inserts preserve staged state", async () => {
+    const { stream } = await createInitializedStream();
+    await stream.write("stable 😀 value");
+    const before = snapshotPendingState(stream);
+
+    await stream.writeBytes(0, new Uint8Array());
+    await stream.writeBytes(2, new Uint8Array(), true);
+    await stream.writeString(2, "");
+    await stream.writeString(2, "", true);
+    await stream.shiftWrite(2, "");
+
+    assertPendingStateMatches(stream, before);
+    assert.equal(await stream.read(), "stable 😀 value");
+});
+
+test("seeded Unicode mutations match the reference at UTF-8 boundaries", async () => {
+    const adapter = new MemoryDataAdapter();
+    let stream = new FileStream(adapter, "unicode-reference-db");
+    let expected = "x".repeat(CHUNK_SIZE - 12) + "a¢€😀Z";
+    let seed = 0x71c0ffee;
+    const random = (limit) => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed % limit;
+    };
+    const symbols = ["a", "¢", "€", "😀"];
+    const sameWidthReplacement = new Map([
+        [1, ["a", "z"]],
+        [2, ["¢", "β"]],
+        [3, ["€", "漢"]],
+        [4, ["😀", "🚀"]],
+    ]);
+    const byteOffset = (characters, index) =>
+        encoder.encode(characters.slice(0, index).join("")).byteLength;
+    const assertMatches = async () => {
+        assert.equal(await stream.read(), expected);
+        assert.equal(await stream.getOffset(), encoder.encode(expected).byteLength);
+    };
+
+    await stream.write(expected);
+    await assertMatches();
+
+    for (let step = 0; step < 30; step += 1) {
+        const characters = Array.from(expected);
+        const operation = random(3);
+
+        if (operation === 0) {
+            const index = random(characters.length + 1);
+            const value = symbols[random(symbols.length)];
+            await stream.writeBytes(byteOffset(characters, index), encoder.encode(value), true);
+            characters.splice(index, 0, value);
+            expected = characters.join("");
+        } else if (operation === 1) {
+            const index = random(characters.length);
+            const width = encoder.encode(characters[index]).byteLength;
+            const options = sameWidthReplacement.get(width);
+            const value = options[random(options.length)];
+            await stream.writeBytes(byteOffset(characters, index), encoder.encode(value));
+            characters[index] = value;
+            expected = characters.join("");
+        } else {
+            const value = symbols[random(symbols.length)];
+            await stream.append(value);
+            expected += value;
+        }
+
+        await assertMatches();
+
+        if (step % 10 === 9) {
+            await stream.flush();
+            stream = new FileStream(adapter, "unicode-reference-db");
+            await assertMatches();
+        }
+    }
+
+    await stream.flush();
+    stream = new FileStream(adapter, "unicode-reference-db");
+    await assertMatches();
+});
