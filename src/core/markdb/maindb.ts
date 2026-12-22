@@ -95,10 +95,9 @@ export class MarkDb {
 
 		if (!this.adapter) return;
 
-		const adapter = this.requireAdapter();
 		const metadataPath = this.metadataPath(DEFAULT_DATABASE_NAME);
 
-		if (!(await adapter.exists(metadataPath))) {
+		if (!(await this.pathExists(metadataPath))) {
 			const database = await this.create(DEFAULT_DATABASE_NAME);
 
 			await database.write(DEFAULT_DATABASE_DATA);
@@ -118,8 +117,8 @@ export class MarkDb {
 	 * If the database is already open, its existing instance is returned.
 	 */
 	async open(name: string): Promise<MarkDbDatabase> {
-		await this.initialize();
 		this.assertName(name);
+		await this.initialize();
 
 		return this.lifecycleMutex.runExclusive(
 			() => this.openUnlocked(name),
@@ -136,7 +135,6 @@ export class MarkDb {
 		name: string,
 		type: DatabaseType = 'text',
 	): Promise<MarkDbDatabase> {
-		await this.initialize();
 		this.assertName(name);
 
 		if (type !== 'text') {
@@ -144,13 +142,14 @@ export class MarkDb {
 				'Unsupported database type.',
 			);
 		}
+		await this.initialize();
 
 		return this.lifecycleMutex.runExclusive(async () => {
 			const adapter = this.requireAdapter();
 
 			if (
 				this.databases.has(name) ||
-				await adapter.exists(this.metadataPath(name))
+				await this.pathExists(this.metadataPath(name))
 			) {
 				throw MarkDbError.alreadyExists(
 					`Database already exists: ${name}`,
@@ -217,8 +216,16 @@ export class MarkDb {
 			const adapter = this.requireAdapter();
 			const path = this.databasePath(name);
 
-			if (await adapter.exists(path)) {
-				await adapter.remove(path);
+			if (await this.pathExists(path)) {
+				try {
+					await adapter.remove(path);
+				} catch (error) {
+					if (error instanceof MarkDbError) throw error;
+					throw MarkDbError.io(
+						`Failed to remove database: ${name}`,
+						error,
+					);
+				}
 			}
 
 			this.databases.delete(name);
@@ -289,7 +296,7 @@ export class MarkDb {
 		const adapter = this.requireAdapter();
 		const metadataPath = this.metadataPath(name);
 
-		if (!(await adapter.exists(metadataPath))) {
+		if (!(await this.pathExists(metadataPath))) {
 			throw MarkDbError.notFound(
 				`Database does not exist: ${name}`,
 			);
@@ -391,8 +398,29 @@ export class MarkDb {
 	private async ensureDirectory(path: string): Promise<void> {
 		const adapter = this.requireAdapter();
 
-		if (!(await adapter.exists(path))) {
-			await adapter.mkdir(path);
+		if (!(await this.pathExists(path))) {
+			try {
+				await adapter.mkdir(path);
+			} catch (error) {
+				if (error instanceof MarkDbError) throw error;
+				throw MarkDbError.io(
+					`Failed to create MarkDB directory: ${path}`,
+					error,
+				);
+			}
+		}
+	}
+
+	/** Checks a storage path and normalizes adapter failures. */
+	private async pathExists(path: string): Promise<boolean> {
+		try {
+			return await this.requireAdapter().exists(path);
+		} catch (error) {
+			if (error instanceof MarkDbError) throw error;
+			throw MarkDbError.io(
+				`Failed to check MarkDB path: ${path}`,
+				error,
+			);
 		}
 	}
 }

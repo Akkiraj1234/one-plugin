@@ -38,7 +38,9 @@ const bundle = await build({
             }));
 
             builder.onResolve({ filter: /^@\// }, (args) => ({
-                path: path.resolve(root, 'src', args.path.slice(2)),
+                path: args.path === '@/utils'
+                    ? path.resolve(root, 'src/utils/index.ts')
+                    : path.resolve(root, 'src', args.path.slice(2)),
             }));
 
             builder.onResolve({ filter: /^\.\/index$/ }, (args) => {
@@ -168,7 +170,6 @@ class MemoryWAL {
 const createManager = (adapter, wal, indexPath = INDEX_PATH) => new IndexManager(
     indexPath,
     adapter,
-    { runExclusive: operation => operation() },
     wal,
 );
 

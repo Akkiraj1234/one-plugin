@@ -37,24 +37,39 @@ const bundle = await build({
         },
     }],
 });
-const { FileStream, MarkDb } = await import(
+const { FileStream, MarkDb, MarkDbError } = await import(
     `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`,
 );
 
 class MemoryAdapter {
     files = new Map();
     directories = new Set();
+    calls = new Map();
+    failures = new Map();
     failChunkWrite = false;
 
-    async exists(path) { return this.files.has(path) || this.directories.has(path); }
+    failNext(method, error = new Error(`Injected ${method} failure`)) {
+        this.failures.set(method, error);
+    }
+    record(method) {
+        this.calls.set(method, (this.calls.get(method) ?? 0) + 1);
+        if (this.failures.has(method)) {
+            const error = this.failures.get(method);
+            this.failures.delete(method);
+            throw error;
+        }
+    }
+    async exists(path) { this.record('exists'); return this.files.has(path) || this.directories.has(path); }
     async read(path) {
+        this.record('read');
         if (!this.files.has(path)) throw new Error(`Missing file: ${path}`);
         return this.files.get(path);
     }
-    async write(path, value) { this.files.set(path, value); }
-    async append(path, value) { this.files.set(path, `${this.files.get(path) ?? ''}${value}`); }
-    async mkdir(path) { this.directories.add(path); }
+    async write(path, value) { this.record('write'); this.files.set(path, value); }
+    async append(path, value) { this.record('append'); this.files.set(path, `${this.files.get(path) ?? ''}${value}`); }
+    async mkdir(path) { this.record('mkdir'); this.directories.add(path); }
     async list(path) {
+        this.record('list');
         return {
             files: [...this.files.keys()].filter((file) => file.startsWith(`${path}/`)),
             folders: [],
@@ -69,20 +84,30 @@ class MemoryAdapter {
         return new TextEncoder().encode(value).buffer;
     }
     async writeBinary(path, value) {
+        this.record('writeBinary');
         if (this.failChunkWrite && path.includes('/chunks/')) {
             this.failChunkWrite = false;
             throw new Error('Injected chunk write failure');
         }
         this.files.set(path, value);
     }
-    async trashSystem(path) { this.files.delete(path); return true; }
-    async trashLocal(path) { this.files.delete(path); }
+    async trashSystem(path) { this.record('trashSystem'); this.files.delete(path); return true; }
+    async trashLocal(path) { this.record('trashLocal'); this.files.delete(path); }
     async remove(path) {
+        this.record('remove');
         this.files.delete(path);
         this.directories.delete(path);
         for (const key of this.files.keys()) if (key.startsWith(`${path}/`)) this.files.delete(key);
         for (const key of this.directories) if (key.startsWith(`${path}/`)) this.directories.delete(key);
     }
+}
+
+async function assertMarkDbError(operation, code) {
+    await assert.rejects(operation, (error) => {
+        assert.ok(error instanceof MarkDbError);
+        assert.equal(error.code, code);
+        return true;
+    });
 }
 
 test('FileStream reads, writes, validates ranges, and recovers an interrupted chunk write', async () => {
@@ -217,4 +242,173 @@ test('MarkDB reopens through FileStream recovery after persistence is interrupte
     const recovered = await new MarkDb({ adapter }, 'OnePlugin/database').open('recovery');
     assert.equal(await recovered.read(), 'durable 🙂 value');
     assert.equal(await adapter.exists('OnePlugin/database/databases/recovery/.wal/filestream.wal'), false);
+});
+
+test('MarkDb rejects unsafe roots and invalid database names before storage access', async () => {
+    const adapter = new MemoryAdapter();
+
+    for (const root of ['', '/', '../database', '.private/db', 'database/../other']) {
+        assert.throws(() => new MarkDb({ adapter }, root), (error) => {
+            assert.ok(error instanceof MarkDbError);
+            assert.equal(error.code, 'INVALID_ARGUMENT');
+            return true;
+        });
+    }
+
+    const manager = new MarkDb({ adapter }, 'valid/database');
+    await assertMarkDbError(manager.create('invalid/name'), 'INVALID_ARGUMENT');
+    await assertMarkDbError(manager.open('with space'), 'INVALID_ARGUMENT');
+    assert.equal(adapter.calls.get('exists') ?? 0, 0);
+});
+
+test('MarkDb initialization wraps adapter failures and retries successfully', async (t) => {
+    await t.test('exists failure', async () => {
+        const adapter = new MemoryAdapter();
+        const manager = new MarkDb({ adapter }, 'retry/exists');
+        const cause = new Error('exists unavailable');
+        adapter.failNext('exists', cause);
+
+        await assert.rejects(manager.initialize(), (error) => {
+            assert.ok(error instanceof MarkDbError);
+            assert.equal(error.code, 'IO_ERROR');
+            assert.equal(error.cause, cause);
+            return true;
+        });
+        await manager.initialize();
+        assert.equal(adapter.directories.has('retry/exists/databases'), true);
+    });
+
+    await t.test('mkdir failure', async () => {
+        const adapter = new MemoryAdapter();
+        const manager = new MarkDb({ adapter }, 'retry/mkdir');
+        adapter.failNext('mkdir');
+
+        await assertMarkDbError(manager.initialize(), 'IO_ERROR');
+        await manager.initialize();
+        assert.equal(adapter.directories.has('retry/mkdir/databases'), true);
+    });
+});
+
+test('concurrent initialize, create, and open calls preserve one managed instance', async () => {
+    const adapter = new MemoryAdapter();
+    const manager = new MarkDb({ adapter }, 'concurrent/database');
+
+    await Promise.all(Array.from({ length: 8 }, () => manager.initialize()));
+    assert.equal(adapter.calls.get('mkdir'), 2);
+
+    const createResults = await Promise.allSettled(
+        Array.from({ length: 8 }, () => manager.create('shared')),
+    );
+    const created = createResults.filter((result) => result.status === 'fulfilled');
+    const rejected = createResults.filter((result) => result.status === 'rejected');
+    assert.equal(created.length, 1);
+    assert.equal(rejected.length, 7);
+    for (const result of rejected) {
+        assert.ok(result.reason instanceof MarkDbError);
+        assert.equal(result.reason.code, 'ALREADY_EXISTS');
+    }
+
+    const opened = await Promise.all(Array.from({ length: 8 }, () => manager.open('shared')));
+    assert.ok(opened.every((database) => database === created[0].value));
+    await manager.closeManager();
+});
+
+test('MarkDb maps create and delete adapter failures to IO_ERROR and allows retry', async () => {
+    const adapter = new MemoryAdapter();
+    const manager = new MarkDb({ adapter }, 'io/database');
+    const writeCause = new Error('metadata write unavailable');
+    adapter.failNext('write', writeCause);
+
+    await assert.rejects(manager.create('notes'), (error) => {
+        assert.ok(error instanceof MarkDbError);
+        assert.equal(error.code, 'IO_ERROR');
+        assert.equal(error.cause, writeCause);
+        return true;
+    });
+
+    const notes = await manager.create('notes');
+    await notes.write('persist before delete');
+    const removeCause = new Error('database removal unavailable');
+    adapter.failNext('remove', removeCause);
+
+    await assert.rejects(manager.delete(notes), (error) => {
+        assert.ok(error instanceof MarkDbError);
+        assert.equal(error.code, 'IO_ERROR');
+        assert.equal(error.cause, removeCause);
+        return true;
+    });
+    assert.equal(await manager.open('notes'), notes);
+
+    await manager.delete(notes);
+    await assertMarkDbError(manager.open('notes'), 'NOT_FOUND');
+    await manager.closeManager();
+});
+
+test('failed close retains the managed handle and pending value for retry', async () => {
+    const adapter = new MemoryAdapter();
+    const manager = new MarkDb({ adapter }, 'close/retry');
+    const database = await manager.create('notes');
+    await database.write('retry the close');
+    adapter.failChunkWrite = true;
+
+    await assertMarkDbError(manager.close(database), 'IO_ERROR');
+    assert.equal(await manager.open('notes'), database);
+    assert.equal(database.isDirty, true);
+
+    await manager.close(database);
+    assert.equal(database.isDirty, false);
+    const reopened = await manager.open('notes');
+    assert.notEqual(reopened, database);
+    assert.equal(await reopened.read(), 'retry the close');
+    await manager.closeManager();
+});
+
+test('ensureDefaultDatabase rejects malformed JSON and invalid schema', async (t) => {
+    const invalidValues = [
+        ['malformed JSON', '{'],
+        ['missing version', '{"applications":{}}'],
+        ['array applications', '{"version":1,"applications":[]}'],
+        ['array top-level value', '[]'],
+    ];
+
+    for (const [label, invalidValue] of invalidValues) {
+        await t.test(label, async () => {
+            const adapter = new MemoryAdapter();
+            const manager = new MarkDb({ adapter }, 'default-validation');
+            const database = await manager.create('oneplugin');
+            await database.write(invalidValue);
+            await database.flush();
+
+            await assertMarkDbError(
+                new MarkDb({ adapter }, 'default-validation').ensureDefaultDatabase(),
+                'CORRUPTED_DATA',
+            );
+            await manager.closeManager();
+        });
+    }
+});
+
+test('database byte ranges validate edge offsets with pending text', async () => {
+    const manager = new MarkDb({ adapter: new MemoryAdapter() }, 'ranges/database');
+    const database = await manager.create('ranges');
+    const value = 'A¢€😀Z';
+    await database.write(value);
+    const encoder = new TextEncoder();
+
+    assert.equal(await database.read(0, 0), '');
+    assert.equal(await database.read(encoder.encode(value).byteLength), '');
+    assert.equal(await database.read(1, 2), '¢');
+
+    for (const [start, length] of [
+        [-1, 1],
+        [0, -1],
+        [1.5, 1],
+        [Number.NaN, 1],
+        [encoder.encode(value).byteLength + 1, 0],
+        [2, 1],
+    ]) {
+        await assertMarkDbError(database.read(start, length), 'INVALID_ARGUMENT');
+    }
+
+    await manager.closeManager();
 });

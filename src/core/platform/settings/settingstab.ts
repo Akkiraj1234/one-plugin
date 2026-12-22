@@ -4,7 +4,7 @@ import type { Plugin, App } from 'obsidian';
 
 import { DirtyObject, isRecord, type DirtyChange } from '@/utils';
 import { settingEventTree, type SettingListener } from './settingeventtree';
-import logoSvg from '../../../../assets/logo1.svg';
+import logoSvg from '../../../../assets/one-pugin-big-logo.svg';
 
 
 /**
